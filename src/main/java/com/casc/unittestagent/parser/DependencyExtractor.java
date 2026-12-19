@@ -6,6 +6,7 @@ import com.github.javaparser.ast.body.FieldDeclaration;
 import com.github.javaparser.ast.body.MethodDeclaration;
 import com.github.javaparser.ast.body.Parameter;
 import com.github.javaparser.ast.body.VariableDeclarator;
+import com.github.javaparser.ast.expr.FieldAccessExpr;
 import com.github.javaparser.ast.expr.MethodCallExpr;
 
 import java.util.ArrayList;
@@ -35,18 +36,26 @@ public class DependencyExtractor {
     public List<DependencyModel> extract(ClassOrInterfaceDeclaration classDeclaration, MethodDeclaration methodDeclaration) {
         Map<String, DependencyModel> dependencies = new LinkedHashMap<>();
         Map<String, String> fields = new LinkedHashMap<>();
+        Set<String> internallyOwned = new LinkedHashSet<>();
 
         if (classDeclaration == null || methodDeclaration == null) {
             return new ArrayList<>();
         }
 
         for (FieldDeclaration field : classDeclaration.getFields()) {
+            // 静态字段（private static final 常量/工具）不是实例依赖：
+            // 提成 @Mock 语义上永远无效（joda Days.PARSER 实测），且会给静态方法
+            // 测试强加 initMocks 样板与 Mockito 运行时依赖。
+            if (field.isStatic()) {
+                continue;
+            }
             boolean annotationDependency = field.getAnnotations().stream()
                     .anyMatch(annotation -> isDependencyAnnotation(annotation.getNameAsString()));
             for (VariableDeclarator variable : field.getVariables()) {
                 String fieldName = variable.getNameAsString();
                 String fieldType = variable.getType().toString();
                 fields.put(fieldName, fieldType);
+                if (OwnedStateAnalyzer.internallyOwned(classDeclaration, field, variable)) internallyOwned.add(fieldName);
                 if (annotationDependency || looksLikeDependency(fieldName, fieldType)) {
                     dependencies.put(fieldName, dependency(fieldName, fieldType));
                 }
@@ -56,7 +65,7 @@ public class DependencyExtractor {
         for (Parameter parameter : methodDeclaration.getParameters()) {
             String parameterName = parameter.getNameAsString();
             String parameterType = parameter.getType().toString();
-            if (looksLikeExternalParameter(parameterName, parameterType)) {
+            if (looksLikeExternalParameter(parameterName, parameterType) || isDataInput(parameter, parameterType)) {
                 DependencyModel dependency = dependency(parameterName, parameterType);
                 dependency.setMethodParameter(true);
                 dependencies.put(parameterName, dependency);
@@ -64,11 +73,21 @@ public class DependencyExtractor {
             }
         }
 
-        for (MethodCallExpr call : methodDeclaration.findAll(MethodCallExpr.class)) {
+        for (MethodCallExpr call : methodDeclaration.findAll(MethodCallExpr.class,
+                c -> CallContextExtractor.belongsToMethod(c, methodDeclaration))) {
             if (call.getScope().isEmpty()) {
                 continue;
             }
-            String scope = call.getScope().get().toString();
+            var receiver = call.getScope().get();
+            String scope;
+            if (receiver instanceof FieldAccessExpr field && field.getScope().isThisExpr()
+                    && field.getScope().asThisExpr().getTypeName().isEmpty()) {
+                scope = field.getNameAsString();
+                // A same-named parameter mock cannot stand in for this field.
+                if (dependencies.containsKey(scope) && dependencies.get(scope).isMethodParameter()) continue;
+            } else if (receiver.isNameExpr()) {
+                scope = receiver.asNameExpr().getNameAsString();
+            } else continue;
             if (!fields.containsKey(scope)) {
                 continue;
             }
@@ -81,6 +100,20 @@ public class DependencyExtractor {
             dependency.setCallExpressions(new ArrayList<>(expressions));
         }
 
+        dependencies.forEach((name, dependency) -> dependency.setInternallyOwned(
+                !dependency.isMethodParameter() && internallyOwned.contains(name)));
+        // A lifecycle-populated state object is not a constructor injection slot. Plan
+        // mocks for the collaborators that actually load it, even in a getter-only target.
+        Set<MethodDeclaration> preparation = new LinkedHashSet<>();
+        dependencies.values().stream().filter(DependencyModel::isInternallyOwned).forEach(d ->
+                preparation.addAll(OwnedStateAnalyzer.initializationMethods(classDeclaration, d.getFieldName())));
+        for (var lifecycle : preparation) for (var call : lifecycle.findAll(MethodCallExpr.class)) {
+            String scope = call.getScope().map(Object::toString).orElse("").replaceFirst("^this\\.", "");
+            if (!fields.containsKey(scope) || internallyOwned.contains(scope)) continue;
+            DependencyModel dependency = dependencies.computeIfAbsent(scope, n -> dependency(n, fields.get(n)));
+            Set<String> methods = new LinkedHashSet<>(dependency.getCalledMethods()); methods.add(call.getNameAsString()); dependency.setCalledMethods(new ArrayList<>(methods));
+            Set<String> expressions = new LinkedHashSet<>(dependency.getCallExpressions()); expressions.add(callExpression(call, classDeclaration)); dependency.setCallExpressions(new ArrayList<>(expressions));
+        }
         return new ArrayList<>(dependencies.values());
     }
 
@@ -145,6 +178,21 @@ public class DependencyExtractor {
                 || text.contains("filter")
                 || text.contains("chain")
                 || text.contains("http");
+    }
+
+    private static boolean isDataInput(Parameter parameter, String type) {
+        if ("java.io.DataInput".equals(type)) return true;
+        if (!"DataInput".equals(type)) return false;
+        return parameter.findCompilationUnit().map(unit -> {
+            if (!unit.findAll(com.github.javaparser.ast.body.TypeDeclaration.class,
+                    t -> "DataInput".equals(t.getNameAsString())).isEmpty()) return false;
+            for (var item : unit.getImports()) {
+                if (!item.isAsterisk() && item.getNameAsString().endsWith(".DataInput"))
+                    return !item.isStatic() && "java.io.DataInput".equals(item.getNameAsString());
+            }
+            return unit.getImports().stream().anyMatch(i -> i.isAsterisk() && !i.isStatic()
+                    && "java.io".equals(i.getNameAsString()));
+        }).orElse(false);
     }
 
     /**

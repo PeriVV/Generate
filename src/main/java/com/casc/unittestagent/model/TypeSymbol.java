@@ -7,6 +7,15 @@ import java.util.List;
  * 描述测试生成所需的一个项目类型及其可调用成员。
  */
 public class TypeSymbol {
+    /** Read a bounded prefix in declaration order, without loading an enum class. */
+    public static final int ENUM_SAMPLE_LIMIT = 64;
+    private List<String> enumConstants = List.of();
+    private List<String> compiledEnumConstants = List.of();
+    public List<String> getEnumConstants() {
+        return enumConstants.isEmpty() ? compiledEnumConstants : enumConstants;
+    }
+    public void setEnumConstants(List<String> names) { enumConstants = List.copyOf(names); }
+    public void setCompiledEnumConstants(List<String> names) { compiledEnumConstants = List.copyOf(names); }
     private String qualifiedName = "";
     private String kind = "class";
     private boolean finalType;
@@ -16,6 +25,24 @@ public class TypeSymbol {
     private List<String> concreteSubtypes = new ArrayList<>();
     private List<CallableSymbol> constructors = new ArrayList<>();
     private List<CallableSymbol> methods = new ArrayList<>();
+    private List<String> apiEvidence = new ArrayList<>();
+    private boolean apiTruncated;
+    private boolean apiComplete;
+    private List<String> superTypes = new ArrayList<>();
+    private boolean compiledSignatureOnly;
+    private List<String> typeParameters = new ArrayList<>();
+    public List<String> getTypeParameters() { return typeParameters; }
+    public void setTypeParameters(List<String> values) { typeParameters = new ArrayList<>(values); }
+    public boolean isCompiledSignatureOnly() { return compiledSignatureOnly; }
+    public void setCompiledSignatureOnly(boolean value) { compiledSignatureOnly = value; }
+
+    public List<String> getApiEvidence() { return apiEvidence; }
+    public boolean isApiTruncated() { return apiTruncated; }
+    public void setApiTruncated(boolean value) { apiTruncated = value; }
+    public boolean isApiComplete() { return apiComplete && !apiTruncated; }
+    public void setApiComplete(boolean value) { apiComplete = value; }
+    public List<String> getSuperTypes() { return superTypes; }
+    public void setSuperTypes(List<String> values) { superTypes = new ArrayList<>(values); }
 
     public String getQualifiedName() {
         return qualifiedName;

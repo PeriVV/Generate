@@ -4,6 +4,13 @@ import com.casc.unittestagent.model.MethodModel;
 import junit.framework.TestCase;
 
 public class JavaSourceAnalyzerMethodSelectionTest extends TestCase {
+    public void testWhitespaceOnMethodLineKeepsTheEditorOnThatMethod() {
+        String source = "class Subject {\n    public void first() {}\n    public void second() {}    \n}";
+        var analyzer = new JavaSourceAnalyzer();
+        assertEquals("second", analyzer.analyze(source, null, 3, 1).getMethodName());
+        assertEquals("second", analyzer.analyze(source, null, 3, 29).getMethodName());
+    }
+
     public void testCaretLineSelectsConcreteNestedOverrideInsteadOfOuterAbstractMethod() {
         String source = """
                 package sample;

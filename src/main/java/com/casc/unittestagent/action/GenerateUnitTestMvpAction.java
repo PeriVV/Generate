@@ -54,6 +54,12 @@ public class GenerateUnitTestMvpAction extends AnAction {
         toolWindow.show(() -> ApplicationManager.getApplication().invokeLater(() -> {
             UnitMindToolWindowPanel panel = UnitMindToolWindowRegistry.get(project);
             if (panel != null) {
+                for (var content : toolWindow.getContentManager().getContents()) {
+                    if (content.getComponent() == panel) {
+                        toolWindow.getContentManager().setSelectedContent(content);
+                        break;
+                    }
+                }
                 panel.setCurrentContextAndAnalyze(editor, finalPsiFile);
             }
         }));

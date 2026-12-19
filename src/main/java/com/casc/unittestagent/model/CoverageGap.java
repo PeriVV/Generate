@@ -6,6 +6,7 @@ import java.util.List;
 /** 反馈给用户和大模型的未覆盖源码目标。 */
 public class CoverageGap {
     public enum Kind { LINE, BRANCH }
+    public record EntryPoint(String methodId, String callPath) { }
 
     private Kind kind = Kind.LINE;
     private int lineNumber;
@@ -18,6 +19,8 @@ public class CoverageGap {
     /** JaCoCo 行计数不能可靠区分 TRUE/FALSE，未知时明确标记 UNKNOWN。 */
     private String missingDirection = "UNKNOWN";
     private List<String> pathConstraints = new ArrayList<>();
+    private List<List<String>> branchAlternatives = List.of();
+    private EntryPoint entryPoint;
 
     public Kind getKind() { return kind; }
     public void setKind(Kind kind) { this.kind = kind == null ? Kind.LINE : kind; }
@@ -43,4 +46,10 @@ public class CoverageGap {
     public void setPathConstraints(List<String> pathConstraints) {
         this.pathConstraints = pathConstraints == null ? new ArrayList<>() : new ArrayList<>(pathConstraints);
     }
+    public List<List<String>> getBranchAlternatives() { return branchAlternatives; }
+    public void setBranchAlternatives(List<List<String>> alternatives) {
+        branchAlternatives = alternatives == null ? List.of() : alternatives.stream().map(List::copyOf).toList();
+    }
+    public EntryPoint getEntryPoint() { return entryPoint; }
+    public void setEntryPoint(EntryPoint value) { entryPoint = value; }
 }

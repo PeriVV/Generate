@@ -2,12 +2,14 @@ package com.casc.unittestagent.coverage;
 
 import com.casc.unittestagent.generator.JUnitMockitoTestGenerator;
 import com.casc.unittestagent.generator.MockStrategyPlanner;
+import com.casc.unittestagent.generator.TestDataGenerator;
 import com.casc.unittestagent.generator.TestScenarioPlanner;
 import com.casc.unittestagent.model.DependencyModel;
 import com.casc.unittestagent.model.GeneratedTestFile;
 import com.casc.unittestagent.model.MethodModel;
 import com.casc.unittestagent.model.ParameterModel;
 import com.casc.unittestagent.model.TestScenario;
+import com.casc.unittestagent.model.TestStrategySelection;
 import com.casc.unittestagent.parser.JavaSourceAnalyzer;
 import junit.framework.TestCase;
 
@@ -20,6 +22,78 @@ import java.util.List;
 
 /** 默认执行的生成→编译→JUnit→JaCoCo 最小闭环。 */
 public class RuleGeneratedCoverageClosureTest extends TestCase {
+    public void testGeneratedShortCircuitInputsReachEachOperandWithCheckedReturns() throws Exception {
+        String source = """
+                package sample;
+                public class Tariff {
+                    public static int fee(int units, boolean priority) {
+                        if (units >= 73 && priority) {
+                            return 11;
+                        }
+                        return 7;
+                    }
+                }
+                """;
+        String code = verifyCompoundBranches(source, "fee", 4);
+        assertTrue(code, code.contains("assertEquals((int) (11), result)"));
+        assertTrue(code, code.contains("assertEquals((int) (7), result)"));
+    }
+
+    public void testGeneratedInputsCoverBothCausesOfPricingRulesException() throws Exception {
+        String source = Files.readString(Path.of("evaluation/cases/class-pure-001/src/main/java/eval/cases/classpure001/PricingRules.java"));
+        String code = verifyCompoundBranches(source, "subtotal", 4);
+        assertTrue(code, code.contains("assertThrows(IllegalArgumentException.class"));
+    }
+
+    public void testNullEmptyBlankAndNonblankInputsCoverEveryStringGuardWithCheckedResults() throws Exception {
+        String source = """
+                package sample;
+                public class Range {
+                    public static int choose(String value) {
+                        if (null == value || value.isEmpty()) return -1;
+                        if (!value.isBlank()) return 1;
+                        return 0;
+                    }
+                }
+                """;
+        String code = verifyCompoundBranches(source, "choose", 6);
+        for (int expected : List.of(-1, 0, 1)) {
+            assertTrue(code, code.contains("assertEquals((int) (" + expected + "), result)"));
+        }
+    }
+
+    private String verifyCompoundBranches(String source, String methodName, int expectedBranches) throws Exception {
+        var method = new JavaSourceAnalyzer().analyze(source, methodName);
+        new TestDataGenerator().enrich(method);
+        var scenarios = new TestScenarioPlanner().plan(method, TestStrategySelection.defaults());
+        var generator = new JUnitMockitoTestGenerator();
+        generator.setMockitoAvailable(false);
+        generator.setTypeInstantiabilityProbe(ignored -> true);
+        var tests = generator.generate(method, scenarios, new MockStrategyPlanner().plan(method, scenarios));
+        Path root = Files.createTempDirectory("unitmind-short-circuit-");
+        try {
+            Path classes = Files.createDirectories(root.resolve("classes"));
+            Path subject = root.resolve(method.getClassName() + ".java");
+            Path test = root.resolve(tests.getFileName());
+            Files.writeString(subject, source);
+            Files.writeString(test, tests.getContent());
+            LocalCoverageClosureSupport.compile(subject, classes, List.of());
+            LocalCoverageClosureSupport.compile(test, classes, List.of());
+            String pkg = method.getPackageName() + ".";
+            var run = LocalCoverageClosureSupport.execute(root, classes, List.of(), source, method,
+                    pkg + tests.getClassName(), pkg + method.getClassName());
+            var snapshot = run.getSnapshot();
+            assertTrue(LocalCoverageClosureSupport.details(run), snapshot.isAvailable() && snapshot.getExecution().isFullySuccessful());
+            String metrics = methodName + ": " + LocalCoverageClosureSupport.metric(snapshot) + ", JUnit " + snapshot.getExecution().getFound();
+            assertEquals(metrics, expectedBranches, snapshot.getBranch().getTotal());
+            assertEquals(metrics, expectedBranches, snapshot.getBranch().getCovered());
+            assertEquals(metrics, snapshot.getLine().getTotal(), snapshot.getLine().getCovered());
+            return tests.getContent();
+        } finally {
+            CompiledTestArtifact.deleteRecursively(root);
+        }
+    }
+
     public void testRuleGeneratedCandidateCompilesRunsAndProducesCoverage() throws Exception {
         String productionCode = """
                 package sample;

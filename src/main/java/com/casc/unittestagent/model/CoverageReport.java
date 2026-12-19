@@ -6,15 +6,36 @@ import java.util.concurrent.CopyOnWriteArrayList;
 
 /** 一次覆盖率闭环的完整、可展示结果。 */
 public class CoverageReport {
+    private CandidateEvidence candidateEvidence;
+    public CandidateEvidence getCandidateEvidence() { return candidateEvidence; }
+    public void setCandidateEvidence(CandidateEvidence value) { candidateEvidence = value; }
+
     private CoverageStatus status = CoverageStatus.NOT_RUN;
+    private double lineThreshold = Double.NaN;
+    private double branchThreshold = Double.NaN;
+    /** Batch workflow total: initial runtime repairs + coverage-loop repairs, without counting shared fixture repairs twice. */
+    private int workflowRepairRounds = -1;
+    public int getWorkflowRepairRounds() { return workflowRepairRounds; }
+    public void setWorkflowRepairRounds(int value) { workflowRepairRounds = Math.max(0, value); }
+    public double getLineThreshold() { return lineThreshold; }
+    public void setLineThreshold(double value) { lineThreshold = value; }
+    public double getBranchThreshold() { return branchThreshold; }
+    public void setBranchThreshold(double value) { branchThreshold = value; }
     private CoverageStopReason stopReason = CoverageStopReason.NONE;
     private CoverageSnapshot generated = new CoverageSnapshot();
     private List<CoverageGap> gaps = new ArrayList<>();
+    /** User-selected targets; only targets still present in a fresh measurement are prioritized. */
+    private List<CoverageGap> preferredGaps = List.of();
+    public List<CoverageGap> getPreferredGaps() { return preferredGaps; }
+    public void setPreferredGaps(List<CoverageGap> value) { preferredGaps = value == null ? List.of() : List.copyOf(value); }
     private List<CoverageSnapshot> history = new ArrayList<>();
     private int rounds;
     private long durationMillis;
     private String codeHash = "";
     private String sourceHash = "";
+    private String runtimeConfigurationOrigin = "IDE";
+    public String getRuntimeConfigurationOrigin() { return runtimeConfigurationOrigin; }
+    public void setRuntimeConfigurationOrigin(String value) { runtimeConfigurationOrigin = value == null ? "IDE" : value; }
     private String message = "";
     private CoveragePhase phase = CoveragePhase.NOT_STARTED;
     private double progressFraction;
@@ -23,6 +44,12 @@ public class CoverageReport {
     private List<CoveragePhase> visitedPhases = new CopyOnWriteArrayList<>();
     /** 实际发出的模型请求数，包含格式重试和瞬时网络重试。 */
     private int modelRequests;
+    private final List<RepairCandidateRejection> candidateRejections = new ArrayList<>();
+    public List<RepairCandidateRejection> getCandidateRejections() { return List.copyOf(candidateRejections); }
+    public void recordCandidateRejection(RepairCandidateRejection rejection) {
+        if (candidateRejections.size() == 64) candidateRejections.remove(0);
+        candidateRejections.add(rejection);
+    }
     /** 已成功返回候选的覆盖率探索调用数。 */
     private int explorationRounds;
     /** 已成功返回候选的编译/运行修复调用数。 */
@@ -54,6 +81,33 @@ public class CoverageReport {
         CoverageReport report = new CoverageReport();
         report.setStatus(status);
         return report;
+    }
+
+    /** Capture on the task thread before queuing an EDT update; later rounds must not alter queued counters. */
+    public CoverageReport snapshotForDisplay() {
+        var copy = new CoverageReport();
+        copy.candidateEvidence = candidateEvidence; copy.status = status; copy.stopReason = stopReason;
+        copy.lineThreshold = lineThreshold; copy.branchThreshold = branchThreshold;
+        copy.workflowRepairRounds = workflowRepairRounds;
+        copy.generated = generated.snapshotForDisplay(); copy.gaps = List.copyOf(gaps); copy.preferredGaps = List.copyOf(preferredGaps);
+        copy.history = history.stream().map(CoverageSnapshot::snapshotForDisplay).toList();
+        copy.rounds = rounds; copy.durationMillis = durationMillis;
+        copy.codeHash = codeHash; copy.sourceHash = sourceHash;
+        copy.runtimeConfigurationOrigin = runtimeConfigurationOrigin; copy.message = message;
+        copy.phase = phase; copy.progressFraction = progressFraction;
+        copy.progressMessage = progressMessage; copy.currentCandidate = currentCandidate;
+        copy.visitedPhases = new CopyOnWriteArrayList<>(visitedPhases);
+        copy.modelRequests = modelRequests; copy.candidateRejections.addAll(candidateRejections);
+        copy.explorationRounds = explorationRounds; copy.repairRounds = repairRounds;
+        copy.transportRetries = transportRetries; copy.formatRetries = formatRetries;
+        copy.acceptedCandidates = acceptedCandidates; copy.compileFailures = compileFailures;
+        copy.runtimeFailures = runtimeFailures; copy.noProgressCandidates = noProgressCandidates;
+        copy.runtimeNoProgressCandidates = runtimeNoProgressCandidates;
+        copy.unchangedResponses = unchangedResponses; copy.modelUnchangedResponses = modelUnchangedResponses;
+        copy.discardedChanges = discardedChanges; copy.lastUnchangedStage = lastUnchangedStage;
+        copy.oracleAssessment = oracleAssessment; copy.sourceBugAnalysis = sourceBugAnalysis;
+        copy.failingTestNamesAtStop = List.copyOf(failingTestNamesAtStop);
+        return copy;
     }
 
     public CoverageStatus getStatus() { return status; }

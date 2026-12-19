@@ -1,11 +1,15 @@
 package com.casc.unittestagent.ui.step;
 
 import com.casc.unittestagent.model.GenerationResult;
+import com.casc.unittestagent.model.MethodModel;
 import com.casc.unittestagent.model.TestScenario;
 import com.casc.unittestagent.model.ClassGenerationResult;
 import com.casc.unittestagent.model.MethodGenerationItem;
 import com.casc.unittestagent.ui.component.UnitMindSectionPanel;
 import com.casc.unittestagent.ui.component.UnitMindWrapLayout;
+import com.intellij.lang.java.lexer.JavaLexer;
+import com.intellij.pom.java.LanguageLevel;
+import com.intellij.psi.JavaTokenType;
 import com.intellij.ui.components.JBPanel;
 import com.intellij.ui.table.JBTable;
 import com.intellij.util.ui.JBUI;
@@ -62,6 +66,11 @@ public class ScenarioStepPanel extends JBPanel<ScenarioStepPanel> {
             add(new UnitMindSectionPanel("整类测试场景", new JScrollPane(classTable)), BorderLayout.CENTER);
             return;
         }
+        if (result != null && result.getMethodModel() != null)
+            add(new com.casc.unittestagent.ui.component.TestStrategySelectionPanel(result.getTestStrategies(), selection -> {
+                result.setTestStrategies(selection); result.setMockStrategy(null);
+                onRestore.run();
+            }), BorderLayout.NORTH);
         DefaultTableModel model = model(result);
         JBTable table = new JBTable(model);
         table.setRowHeight(26);
@@ -96,7 +105,7 @@ public class ScenarioStepPanel extends JBPanel<ScenarioStepPanel> {
      * 构建场景表格模型。填充阶段由 {@code syncing} 保护，不触发回写。
      */
     private DefaultTableModel model(GenerationResult result) {
-        DefaultTableModel model = new DefaultTableModel(new String[]{"生成", "场景类型", "场景名称", "触发条件", "期望结果", "测试方法名"}, 0) {
+        DefaultTableModel model = new DefaultTableModel(new String[]{"生成", "场景类型", "场景名称", "触发条件", "期望结果", "测试方法名", "策略依据", "预期依据"}, 0) {
             @Override
             public Class<?> getColumnClass(int columnIndex) {
                 return columnIndex == COLUMN_ENABLED ? Boolean.class : String.class;
@@ -105,7 +114,7 @@ public class ScenarioStepPanel extends JBPanel<ScenarioStepPanel> {
             @Override
             public boolean isCellEditable(int row, int column) {
                 // 期望结果列由场景类型推导，属于只读展示，用户应编辑场景类型。
-                return column != 4;
+                return column != 4 && column != 6 && column != 7;
             }
         };
         syncing = true;
@@ -115,14 +124,16 @@ public class ScenarioStepPanel extends JBPanel<ScenarioStepPanel> {
             model.addRow(new Object[]{false, "未生成", "暂无推荐场景", "未识别到可规划路径", "请手动新增场景", "shouldHandleCustomScenario"});
         } else {
             for (TestScenario scenario : result.getScenarios()) {
-                scenario.setEnabled(isExecutable(scenario));
+                scenario.setEnabled(scenario.isEnabled() && isExecutable(scenario));
                 rowScenarios.add(scenario);
                 model.addRow(new Object[]{scenario.isEnabled(),
                         scenario.getType(),
                         scenario.getDisplayNameCn(),
                         triggerText(scenario),
                         expectedText(scenario),
-                        scenario.getMethodNameEn()});
+                        scenario.getMethodNameEn(), scenario.getStrategies().stream().sorted().map(com.casc.unittestagent.model.TestStrategy::getLabel)
+                                .collect(java.util.stream.Collectors.joining(" / ")),
+                        scenario.isReadinessAssessed() ? scenario.getReadiness().label() + "：" + scenario.getReadinessReason() : "生成前评估"});
             }
         }
         syncing = false;
@@ -158,7 +169,7 @@ public class ScenarioStepPanel extends JBPanel<ScenarioStepPanel> {
             } else if (column == COLUMN_NAME) {
                 scenario.setDisplayNameCn(String.valueOf(value));
             } else if (column == COLUMN_TRIGGER) {
-                applyTrigger(scenario, String.valueOf(value));
+                if (!applyTrigger(scenario, String.valueOf(value), result.getMethodModel())) return;
             } else if (column == COLUMN_METHOD_NAME) {
                 scenario.setMethodNameEn(String.valueOf(value));
             } else {
@@ -180,16 +191,50 @@ public class ScenarioStepPanel extends JBPanel<ScenarioStepPanel> {
     /**
      * 触发条件文本回写：原有分支列表的场景拆回分支，其余写入描述。
      */
-    private void applyTrigger(TestScenario scenario, String text) {
+    static boolean applyTrigger(TestScenario scenario, String text, MethodModel method) {
+        if (text.equals(triggerText(scenario))) return false;
+        var parts = splitTrigger(text);
+        scenario.setInputValues(java.util.Map.of()); scenario.setTargetConditions(List.of());
+        var assignments = new java.util.LinkedHashMap<String, String>();
+        for (String part : parts) {
+            var match = java.util.regex.Pattern.compile("(?s)^\\s*([A-Za-z_$][\\w$]*)\\s*=\\s*(?!=)(.+)$").matcher(part);
+            if (!match.matches() || method.getParameters().stream().noneMatch(p -> p.getName().equals(match.group(1)))) { assignments.clear(); break; }
+            try { com.github.javaparser.StaticJavaParser.parseExpression(match.group(2)); assignments.put(match.group(1), match.group(2).strip()); }
+            catch (RuntimeException invalid) { assignments.clear(); break; }
+        }
+        scenario.setInputExpressions(List.of(text));
+        if (!assignments.isEmpty()) { scenario.setInputValues(assignments); return true; }
+        try {
+            for (String condition : parts) com.github.javaparser.StaticJavaParser.parseExpression(condition);
+            scenario.setTargetConditions(parts);
+        } catch (RuntimeException invalid) { /* Free text is still retained for model-assisted generation. */ }
         if (scenario.getCoveredBranches() != null && !scenario.getCoveredBranches().isEmpty()) {
-            List<String> branches = new ArrayList<>();
-            for (String part : text.split(";")) {
-                if (!part.isBlank()) branches.add(part.trim());
-            }
-            scenario.setCoveredBranches(branches);
+            scenario.setCoveredBranches(parts);
         } else {
             scenario.setDescription(text);
         }
+        return true;
+    }
+
+    /** 只用顶层分号分隔条件，保留 Java 字面量、注释和 lambda 代码块里的分号。 */
+    static List<String> splitTrigger(String text) {
+        var parts = new ArrayList<String>();
+        var lexer = new JavaLexer(LanguageLevel.HIGHEST);
+        int start = 0, depth = 0;
+        for (lexer.start(text); lexer.getTokenType() != null; lexer.advance()) {
+            var token = lexer.getTokenType();
+            if (token == JavaTokenType.LPARENTH || token == JavaTokenType.LBRACKET || token == JavaTokenType.LBRACE) depth++;
+            else if (token == JavaTokenType.RPARENTH || token == JavaTokenType.RBRACKET || token == JavaTokenType.RBRACE)
+                depth = Math.max(0, depth - 1);
+            else if (depth == 0 && token == JavaTokenType.SEMICOLON) {
+                String part = text.substring(start, lexer.getTokenStart()).strip();
+                if (!part.isEmpty()) parts.add(part);
+                start = lexer.getTokenEnd();
+            }
+        }
+        String tail = text.substring(start).strip();
+        if (!tail.isEmpty()) parts.add(tail);
+        return parts;
     }
 
     /**
@@ -249,7 +294,10 @@ public class ScenarioStepPanel extends JBPanel<ScenarioStepPanel> {
     /**
      * 生成触发条件文本。
      */
-    private String triggerText(TestScenario scenario) {
+    private static String triggerText(TestScenario scenario) {
+        if (!scenario.getInputValues().isEmpty()) return scenario.getInputValues().entrySet().stream().sorted(java.util.Map.Entry.comparingByKey())
+                .map(e -> e.getKey() + "=" + e.getValue()).collect(java.util.stream.Collectors.joining("; "));
+        if (!scenario.getTargetConditions().isEmpty()) return String.join("; ", scenario.getTargetConditions());
         if (scenario.getCoveredBranches() != null && !scenario.getCoveredBranches().isEmpty()) {
             return String.join("; ", scenario.getCoveredBranches());
         }

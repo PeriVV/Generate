@@ -25,6 +25,129 @@ import static org.junit.Assert.assertEquals;
 
 public class LlmPromptBuilderTest {
     @Test
+    public void coverageExplorationRequestsNewMembersAndRepairsKeepTheirOwnSchemas() {
+        var request = new LlmGenerationRequest();
+        var builder = new LlmPromptBuilder();
+        String exploration = builder.coveragePrompt(request);
+        assertTrue(exploration.contains("\"additionalMethods\":["));
+        assertFalse(exploration.contains("\"testCode\":"));
+        assertFalse(exploration.contains("\"methodPatches\":"));
+
+        var failure = new RuntimeDiagnostic();
+        failure.setTestId("SubjectTest#fails");
+        request.setRuntimeDiagnostics(List.of(failure));
+        String runtime = builder.coveragePrompt(request);
+        assertTrue(runtime.contains("\"methodPatches\":["));
+        assertFalse(runtime.contains("\"additionalMethods\":["));
+
+        request.setCompilerDiagnostics(List.of(new CompileDiagnostic(
+                "ERROR", "CANNOT_FIND_SYMBOL", "missing method", 1, 1, "missing()", true)));
+        String compile = builder.coveragePrompt(request);
+        assertTrue(compile.contains("\"testCode\":"));
+        assertFalse(compile.contains("\"additionalMethods\":["));
+        assertFalse(compile.contains("\"methodPatches\":["));
+    }
+
+    @Test public void generationCarriesArrangementAndDeferredObservationFacts() {
+        var request=new LlmGenerationRequest();request.setClassName("Subject");
+        request.setBehaviorObservationFacts(List.of("SAVE_RETURN_IGNORED: actual repository path", "DEFERRED_QUERY_PREDICATE: deleted"));
+        String prompt=new LlmPromptBuilder().userPrompt(request);
+        assertTrue(prompt.contains("behaviorObservationFacts"));assertTrue(prompt.contains("actual repository path"));
+        assertTrue(prompt.contains("Captor")); assertTrue(prompt.contains("不能仅替代仓储返回值"));
+    }
+    @Test public void generationIncludesBoundedInitializationContextBeforeStaticCalls() {
+        var request=new LlmGenerationRequest();request.setClassName("Subject");request.setClassSourceCode("""
+                package sample;
+                @lombok.Data class Subject {
+                    static final Object BEAN=Holder.getBean();
+                    boolean valid;
+                    Subject(String name) { initialize(name); }
+                    static { prepare(); }
+                    @jakarta.annotation.PostConstruct public void init() { install(); }
+                    public void unrelated() { unrelatedBodyMustStayOut(); }
+                }
+                """);
+        String prompt=new LlmPromptBuilder().userPrompt(request);
+        assertTrue(prompt.contains("classInitializationSource"));
+        assertTrue(prompt.contains("BEAN = Holder.getBean()"));
+        assertTrue(prompt.contains("boolean valid"));
+        assertTrue(prompt.contains("initialize(name)"));assertTrue(prompt.contains("prepare()"));
+        assertTrue(prompt.contains("install()"));assertFalse(prompt.contains("unrelatedBodyMustStayOut"));
+    }
+    @Test public void verifiedInputCodecsReachEveryModeWithoutBecomingOracleAuthority() {
+        var request = new LlmGenerationRequest();
+        request.setVerifiedInputContracts(List.of("sample.Format.FIRST.getCode() = \"wire-one\""));
+        var builder = new LlmPromptBuilder();
+        for (String prompt : List.of(builder.userPrompt(request), builder.repairPrompt(request),
+                builder.classRepairPrompt(request), builder.coveragePrompt(request))) {
+            assertTrue(prompt.contains("verifiedInputContracts")); assertTrue(prompt.contains("wire-one"));
+        }
+        assertTrue(request.getSourceBackedArrangeEvidence().isEmpty());
+        assertTrue(builder.userPrompt(request).contains("禁止猜写格式字符串"));
+    }
+    @Test public void springContractsAndDeepestCauseReachEveryModelMode() {
+        var request = new LlmGenerationRequest();
+        request.setClassSourceCode("class Subject { @org.springframework.beans.factory.annotation.Value(\"${actual.key:default}\") String value; }");
+        var diagnostic=new RuntimeDiagnostic();diagnostic.setCategory("FRAMEWORK_CONTEXT_BOOTSTRAP_FAILURE");
+        diagnostic.setSharedContextFailure(true);diagnostic.setFailureDetails("wrapper".repeat(3000));
+        diagnostic.setRootCauseType("sample.Deepest");diagnostic.setRootCauseMessage("required key at deepest cause");
+        diagnostic.setCauseDetails(List.of("Caused by: sample.Deepest: required key at deepest cause"));
+        request.setRuntimeDiagnostics(List.of(diagnostic));
+        var builder=new LlmPromptBuilder();
+        for(String prompt:List.of(builder.userPrompt(request),builder.repairPrompt(request),builder.classRepairPrompt(request),builder.coveragePrompt(request))) {
+            assertTrue(prompt.contains("springPropertyBindings"));assertTrue(prompt.contains("actual.key"));
+        }
+        for(String prompt:List.of(builder.classRepairPrompt(request),builder.coveragePrompt(request))) {
+            assertTrue(prompt.contains("required key at deepest cause")); assertTrue(prompt.contains("sharedContextFailure"));
+        }
+        for(String system:List.of(builder.systemPrompt(),builder.repairSystemPrompt(),builder.classRepairSystemPrompt(),builder.coverageSystemPrompt())) {
+            assertTrue(system.contains("Spring 属性与生命周期规则")); assertTrue(system.contains("context.getBean"));
+        }
+    }
+
+    @Test public void everyGenerationAndRepairModeSharesObjectGraphAndBehaviorContracts() {
+        var builder=new LlmPromptBuilder();
+        for(String prompt:List.of(builder.systemPrompt(),builder.repairSystemPrompt(),builder.classRepairSystemPrompt(),builder.coverageSystemPrompt())) {
+            assertTrue(prompt.contains("mock 对象图"));
+            assertTrue(prompt.contains("private final/static"));
+            assertTrue(prompt.contains("公开入口"));
+            assertTrue(prompt.contains("独立权威授权"));
+        }
+    }
+    @Test
+    public void generationAndRepairShareRealTestDoubleTypeContracts() {
+        var builder = new LlmPromptBuilder();
+        for (String prompt : java.util.List.of(builder.systemPrompt(), builder.repairSystemPrompt(),
+                builder.coverageSystemPrompt(), builder.classRepairSystemPrompt())) {
+            assertTrue(prompt.contains("implements 仅用于 interface"));
+            assertTrue(prompt.contains("全部继承的抽象方法"));
+            assertTrue(prompt.contains("API 不完整时"));
+            assertTrue(prompt.contains("生产源码已独立通过"));
+        }
+    }
+    @Test
+    public void serializesMatcherOriginSeparatelyFromFailingJUnitTest() {
+        var diagnostic = new RuntimeDiagnostic(); diagnostic.setTestId("T#detected()");
+        diagnostic.setOriginLocations(List.of(new com.casc.unittestagent.model.RuntimeFailureOrigin(
+                "T#origin()", 42, "when(Real.call(any()))", "-> at T.origin(T.java:42)")));
+        var request = new LlmGenerationRequest(); request.setRuntimeDiagnostics(List.of(diagnostic));
+        String prompt = new LlmPromptBuilder().coveragePrompt(request);
+        assertTrue(prompt.contains("\"originLocations\"")); assertTrue(prompt.contains("T#origin()"));
+        assertTrue(prompt.contains("T#detected()")); assertTrue(prompt.contains("不能改无关测试"));
+    }
+    @Test public void initializationRepairUsesPhaseAndSharedFixtureEvidenceWithoutRequestingBusinessOracle() {
+        var diagnostic = new RuntimeDiagnostic(); diagnostic.setCategory("MOCKITO_FIXTURE_INITIALIZATION_FAILURE");
+        diagnostic.setFailurePhase(com.casc.unittestagent.model.RuntimeFailurePhase.TEST_SETUP);
+        diagnostic.setFixtureField("service"); diagnostic.setLifecycleEvidence(List.of("Mockito @Spy constructor failure"));
+        var request = new LlmGenerationRequest(); request.setRuntimeDiagnostics(List.of(diagnostic));
+        String prompt = new LlmPromptBuilder().classRepairPrompt(request);
+        assertTrue(prompt.contains("SHARED_FIXTURE + REPAIR_TEST + KEEP + NONE"));
+        assertTrue(prompt.contains("不需要业务 Oracle 证据或 NullPointerException"));
+        assertTrue(prompt.contains("\"failurePhase\": \"TEST_SETUP\""));
+        assertTrue(prompt.contains("\"fixtureField\": \"service\""));
+        assertTrue(prompt.contains("Mockito @Spy constructor failure"));
+    }
+    @Test
     public void runtimeRepairIncludesCompleteClassConstantsForExceptionPathAdjudication() {
         RuntimeDiagnostic diagnostic = new RuntimeDiagnostic();
         diagnostic.setCategory("ASSERTION_EXPECTED_EXCEPTION_NOT_THROWN");
@@ -383,6 +506,41 @@ public class LlmPromptBuilderTest {
                 || secondPrompt.matches("(?s).*\\{[^{}]*\\\"primary\\\": true[^{}]*\\\"line\\\": 20[^{}]*}.*"));
         assertTrue(firstPrompt.contains("\"omittedGapCount\": 1"));
         assertTrue(firstPrompt.contains("coverage.gaps[0] 是唯一主目标"));
+    }
+
+    @Test
+    public void selectedCoverageTargetTakesPriorityOnlyWhileStillUncovered() {
+        var automatic = gap(CoverageGap.Kind.BRANCH, 10, "automaticTarget();");
+        var requested = gap(CoverageGap.Kind.LINE, 80, "selectedTarget();");
+        var report = new CoverageReport(); report.setGaps(List.of(automatic, requested)); report.setPreferredGaps(List.of(requested));
+        var request = new LlmGenerationRequest(); request.setCoverageReport(report);
+        String prompt = new LlmPromptBuilder().coveragePrompt(request);
+        assertTrue(prompt.contains("selectedTarget();")); assertFalse(prompt.contains("automaticTarget();"));
+        assertEquals(1, report.snapshotForDisplay().getPreferredGaps().size());
+        report.setGaps(List.of(automatic));
+        prompt = new LlmPromptBuilder().coveragePrompt(request);
+        assertTrue(prompt.contains("automaticTarget();")); assertFalse(prompt.contains("selectedTarget();"));
+    }
+
+    @Test
+    public void coveragePromptRotatesSourceCombinationsWithoutClaimingMeasuredDirection() {
+        var gap = gap(CoverageGap.Kind.BRANCH, 9, "if (paid && ready) return 2;");
+        gap.setEntryPoint(new CoverageGap.EntryPoint("sample.Subject#compute(boolean,boolean)", "compute → choose(paid, ready) L9"));
+        gap.setBranchAlternatives(List.of(List.of("(paid) == false"),
+                List.of("(paid) == true", "(ready) == false"), List.of("(paid) == true", "(ready) == true")));
+        var report = new CoverageReport();
+        report.setGaps(List.of(gap));
+        var request = new LlmGenerationRequest();
+        request.setCoverageReport(report);
+        var builder = new LlmPromptBuilder();
+        String initial = builder.coveragePrompt(request);
+        report.incrementModelRequests();
+        report.incrementNoProgressCandidates();
+        String repeated = builder.coveragePrompt(request);
+        assertTrue(initial.contains("\"missingDirection\": \"UNKNOWN\""));
+        assertTrue(initial.contains("\"entryMethod\": \"sample.Subject#compute(boolean,boolean)\""));
+        assertTrue(initial.indexOf("(paid) == false") < initial.indexOf("(ready) == false"));
+        assertTrue(repeated.indexOf("(ready) == false") < repeated.indexOf("(paid) == false"));
     }
 
     @Test

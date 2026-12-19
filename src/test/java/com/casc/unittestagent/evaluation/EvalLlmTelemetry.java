@@ -19,6 +19,7 @@ public final class EvalLlmTelemetry implements LlmClientFactory {
     private final AtomicInteger errors = new AtomicInteger();
     private final AtomicLong durationMillis = new AtomicLong();
     private final AtomicReference<String> initialTestCode = new AtomicReference<>("");
+    private final java.util.List<String> generatedCandidates=new java.util.concurrent.CopyOnWriteArrayList<>();
     private final AtomicInteger generationRequests = new AtomicInteger();
     private final AtomicInteger compileRepairRequests = new AtomicInteger();
     private final AtomicInteger coverageExplorationRequests = new AtomicInteger();
@@ -47,6 +48,7 @@ public final class EvalLlmTelemetry implements LlmClientFactory {
     public int getErrors() { return errors.get(); }
     public long getDurationMillis() { return durationMillis.get(); }
     public String getInitialTestCode() { return initialTestCode.get(); }
+    public java.util.List<String> getGeneratedCandidates(){return java.util.List.copyOf(generatedCandidates);}
     public int getGenerationRequests() { return generationRequests.get(); }
     public int getCompileRepairRequests() { return compileRepairRequests.get(); }
     public int getCoverageExplorationRequests() { return coverageExplorationRequests.get(); }
@@ -72,6 +74,7 @@ public final class EvalLlmTelemetry implements LlmClientFactory {
             LlmGenerationResponse response = call(Phase.GENERATION, () -> client.generateUnitTest(request));
             if (response != null && response.getTestCode() != null) {
                 initialTestCode.compareAndSet("", response.getTestCode());
+                if(!response.getTestCode().isBlank() && generatedCandidates.size()<16)generatedCandidates.add(response.getTestCode());
             }
             return response;
         }

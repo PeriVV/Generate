@@ -19,6 +19,24 @@ public class MockStrategy {
     private List<String> neverRules = new ArrayList<>();
     /** Mock 策略页统一表格使用的依赖处理建议。 */
     private List<MockStrategyItem> strategyItems = new ArrayList<>();
+    private String userRequirements = "";
+    private List<String> planningWarnings = List.of();
+
+    public String getUserRequirements() {
+        return userRequirements == null ? "" : userRequirements;
+    }
+
+    public void setUserRequirements(String userRequirements) {
+        this.userRequirements = userRequirements == null ? "" : userRequirements;
+    }
+
+    public List<String> getPlanningWarnings() {
+        return planningWarnings == null ? List.of() : planningWarnings;
+    }
+
+    public void setPlanningWarnings(List<String> planningWarnings) {
+        this.planningWarnings = planningWarnings == null ? List.of() : List.copyOf(planningWarnings);
+    }
 
     /**
      * 读取需要声明为 @Mock 的字段名集合。
@@ -133,5 +151,18 @@ public class MockStrategy {
      */
     public void setStrategyItems(List<MockStrategyItem> strategyItems) {
         this.strategyItems = strategyItems;
+    }
+
+    /** Detached editable inputs for a background execution task. */
+    public MockStrategy copy() {
+        var copy = new MockStrategy();
+        copy.mockFields = mockFields == null ? new ArrayList<>() : new ArrayList<>(mockFields);
+        copy.whenRules = whenRules == null ? new ArrayList<>() : new ArrayList<>(whenRules);
+        copy.verifyRules = verifyRules == null ? new ArrayList<>() : new ArrayList<>(verifyRules);
+        copy.neverRules = neverRules == null ? new ArrayList<>() : new ArrayList<>(neverRules);
+        copy.strategyItems = strategyItems == null ? new ArrayList<>() : new ArrayList<>(strategyItems.stream().map(MockStrategyItem::copy).toList());
+        copy.setUserRequirements(getUserRequirements());
+        copy.setPlanningWarnings(getPlanningWarnings());
+        return copy;
     }
 }

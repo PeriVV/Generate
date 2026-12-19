@@ -7,6 +7,7 @@ import com.casc.unittestagent.model.TypeSymbol;
 import com.intellij.openapi.editor.Document;
 import com.intellij.openapi.editor.Editor;
 import com.intellij.openapi.module.Module;
+import com.intellij.openapi.progress.ProgressManager;
 import com.intellij.openapi.project.DumbService;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.roots.ProjectFileIndex;
@@ -14,26 +15,34 @@ import com.intellij.psi.JavaPsiFacade;
 import com.intellij.psi.JavaResolveResult;
 import com.intellij.psi.PsiAnnotation;
 import com.intellij.psi.PsiClass;
+import com.intellij.psi.PsiClassType;
+import com.intellij.psi.PsiDeclarationStatement;
 import com.intellij.psi.PsiElement;
 import com.intellij.psi.PsiExpression;
 import com.intellij.psi.PsiField;
 import com.intellij.psi.PsiJavaCodeReferenceElement;
 import com.intellij.psi.PsiFile;
 import com.intellij.psi.PsiJavaFile;
+import com.intellij.psi.PsiLocalVariable;
 import com.intellij.psi.PsiMethod;
 import com.intellij.psi.PsiMethodCallExpression;
 import com.intellij.psi.PsiModifier;
 import com.intellij.psi.PsiNewExpression;
 import com.intellij.psi.PsiParameter;
+import com.intellij.psi.PsiPrimitiveType;
 import com.intellij.psi.PsiDocumentManager;
 import com.intellij.psi.PsiReferenceExpression;
 import com.intellij.psi.PsiRecordComponent;
 import com.intellij.psi.PsiSubstitutor;
 import com.intellij.psi.PsiType;
+import com.intellij.psi.PsiTypeCastExpression;
 import com.intellij.psi.PsiTypeParameter;
 import com.intellij.psi.util.PsiTreeUtil;
+import com.intellij.psi.util.ClassUtil;
 import com.intellij.psi.util.PsiTypesUtil;
 import com.intellij.psi.util.PsiUtil;
+import com.intellij.psi.search.GlobalSearchScope;
+import com.intellij.psi.search.GlobalSearchScopesCore;
 import com.intellij.psi.search.searches.ReferencesSearch;
 import com.intellij.psi.search.searches.ClassInheritorsSearch;
 
@@ -51,7 +60,7 @@ import java.util.Set;
 public class ProjectSymbolSnapshotBuilder {
     private static final int MAX_REACHABLE_DEPTH = 2;
     private static final int MAX_TYPE_COUNT = 40;
-    private static final int MAX_METHOD_COUNT_PER_TYPE = 40;
+    private static final int MAX_METHOD_COUNT_PER_TYPE = 100;
     /** 字段构造器兜底在 40 类型主预算之外允许追加的独立名额，避免抢占可达类型。 */
     private static final int MAX_FIELD_CONSTRUCTOR_TYPE_COUNT = 12;
     /** Lombok 构造器注解：生成的构造器在源码 PSI 中不存在，必须按 Lombok 语义合成签名。 */
@@ -62,6 +71,10 @@ public class ProjectSymbolSnapshotBuilder {
      * 构造符号快照。调用方必须在 read action 中执行。
      */
     public ProjectSymbolSnapshot build(Project project, PsiFile psiFile, Editor editor, MethodModel methodModel) {
+        return build(project, psiFile, editor == null ? -1 : editor.getCaretModel().getOffset(), methodModel);
+    }
+
+    public ProjectSymbolSnapshot build(Project project, PsiFile psiFile, int caretOffset, MethodModel methodModel) {
         ProjectSymbolSnapshot snapshot = new ProjectSymbolSnapshot();
         if (project == null || !(psiFile instanceof PsiJavaFile) || methodModel == null) {
             snapshot.getUnresolvedSymbols().add("缺少项目、Java PSI 文件或方法模型。");
@@ -78,46 +91,91 @@ public class ProjectSymbolSnapshotBuilder {
         snapshot.setModuleName(module == null ? "" : module.getName());
         snapshot.setLanguageLevel(PsiUtil.getLanguageLevel(psiFile).toString());
 
-        PsiMethod targetMethod = locateTargetMethod((PsiJavaFile) psiFile, editor, methodModel);
+        PsiMethod targetMethod = locateTargetMethod((PsiJavaFile) psiFile, caretOffset, methodModel);
         if (targetMethod == null || targetMethod.getContainingClass() == null) {
             snapshot.getUnresolvedSymbols().add("无法在 PSI 中定位被测方法：" + methodModel.getMethodName());
             return snapshot;
         }
 
         PsiClass targetClass = targetMethod.getContainingClass();
+        methodModel.setJvmDescriptor(resolvedDescriptor(targetMethod));
+        var executionPaths = ownerMatches(targetMethod, methodModel) ? SourceExecutionPathAnalyzer.analyze(targetMethod) : null;
         snapshot.setTargetType(qualifiedName(targetClass));
         snapshot.setTargetMethod(toCallable(targetMethod, null));
-        List<String> testExamples = existingTestExamples(project, targetClass, targetMethod);
+        List<String> testExamples = existingTestExamples(project, targetMethod);
         snapshot.setTestExamples(testExamples);
+        var fixtureExamples = new ArrayList<String>();
+        collectTestExamples(project, targetClass, fixtureExamples, new LinkedHashSet<>());
+        snapshot.setFixtureExamples(fixtureExamples);
         snapshot.setContractFacts(contractFacts(targetClass, targetMethod, testExamples));
 
         SnapshotCollector collector = new SnapshotCollector(project, targetMethod, snapshot);
         collector.addType(targetClass, true);
+        collector.addInitialCastFixture();
         for (PsiParameter parameter : targetMethod.getParameterList().getParameters()) {
             collector.addFixtureType(PsiTypesUtil.getPsiClass(parameter.getType()));
         }
         collector.collectFromMethod(targetMethod, 0);
+        collector.addTargetTestApis(targetClass);
+        collector.collectStaticInitialization(targetClass);
         collector.addClassFieldConstructorSignatures(targetClass);
         snapshot.setTypes(new ArrayList<>(collector.types.values()));
+        ProgressManager.checkCanceled();
+        if (executionPaths != null) methodModel.setExecutionPaths(executionPaths);
         return snapshot;
     }
 
-    private PsiMethod locateTargetMethod(PsiJavaFile psiFile, Editor editor, MethodModel methodModel) {
+    private static String resolvedDescriptor(PsiMethod method) {
+        // IDEA omits unresolved types from an ASM signature. Only publish a complete descriptor.
+        if (method.getReturnType() != null && !hasBinaryName(method.getReturnType())) return "";
+        for (PsiParameter parameter : method.getParameterList().getParameters()) {
+            if (!hasBinaryName(parameter.getType())) return "";
+        }
+        return ClassUtil.getAsmMethodSignature(method);
+    }
+
+    private static boolean hasBinaryName(PsiType type) {
+        PsiType component = type.getDeepComponentType();
+        if (component instanceof PsiPrimitiveType) return true;
+        String name = ClassUtil.getBinaryPresentation(component);
+        return name.startsWith("L") && name.endsWith(";");
+    }
+
+    /** Adds call-path facts before the class workflow plans any test inputs. Requires a read action. */
+    public void enrichExecutionPaths(PsiJavaFile file, MethodModel model) {
+        PsiMethod target = locateTargetMethod(file, -1, model);
+        if (ownerMatches(target, model)) model.setExecutionPaths(SourceExecutionPathAnalyzer.analyze(target));
+    }
+
+    /** Resolves the analyzed declaration for both usage search and symbol collection under a read action. */
+    public PsiMethod locateTargetMethod(PsiJavaFile psiFile, int caretOffset, MethodModel methodModel) {
+        Document document = PsiDocumentManager.getInstance(psiFile.getProject()).getDocument(psiFile);
+        int line = methodModel.getNameLine() - 1;
+        if (document != null && line >= 0 && line < document.getLineCount() && methodModel.getNameColumn() > 0) {
+            int offset = document.getLineStartOffset(line) + methodModel.getNameColumn() - 1;
+            if (offset < document.getLineEndOffset(line)) {
+                var element = psiFile.findElementAt(offset);
+                if (element != null && element.getParent() instanceof PsiMethod declaration
+                        && element.equals(declaration.getNameIdentifier()) && methodModel.getMethodName().equals(declaration.getName())) {
+                    return declaration;
+                }
+            }
+        }
         PsiMethod current = null;
-        if (editor != null) {
-            PsiElement element = psiFile.findElementAt(editor.getCaretModel().getOffset());
+        if (caretOffset >= 0) {
+            PsiElement element = psiFile.findElementAt(caretOffset);
             current = PsiTreeUtil.getParentOfType(element, PsiMethod.class, false);
         }
 
         List<PsiMethod> matching = new ArrayList<>();
         for (PsiMethod method : PsiTreeUtil.findChildrenOfType(psiFile, PsiMethod.class)) {
+            ProgressManager.checkCanceled();
             if (methodModel.getMethodName().equals(method.getName()) && sameParameters(method, methodModel)) {
                 matching.add(method);
             }
         }
         if (matching.isEmpty()) return null;
 
-        Document document = PsiDocumentManager.getInstance(psiFile.getProject()).getDocument(psiFile);
         if (current != null && matching.contains(current)
                 && sourceRangeDistance(current, methodModel, document) == 0) {
             return current;
@@ -205,9 +263,38 @@ public class ProjectSymbolSnapshotBuilder {
         symbol.setParameterTypes(parameters);
         symbol.setVisibility(visibility(method));
         symbol.setStaticMethod(method.hasModifierProperty(PsiModifier.STATIC));
+        symbol.setFinalMethod(method.hasModifierProperty(PsiModifier.FINAL));
+        symbol.setAbstractMethod(method.hasModifierProperty(PsiModifier.ABSTRACT));
+        symbol.setThrownTypes(java.util.Arrays.stream(method.getThrowsList().getReferencedTypes()).map(t -> canonicalType(t)).toList());
+        // ClsTypeParameter.getText() asks the IDE decompiler for a source mirror; old
+        // IDEs cannot mirror newer JDK classes. Signature stubs are sufficient here.
+        symbol.setTypeParameters(java.util.Arrays.stream(method.getTypeParameters()).map(p -> {
+            List<String> bounds = java.util.Arrays.stream(p.getExtendsListTypes()).map(t -> canonicalType(t))
+                    .filter(t -> !t.equals("java.lang.Object")).toList();
+            return p.getName() + (bounds.isEmpty() ? "" : " extends " + String.join(" & ", bounds));
+        }).toList());
         symbol.setVarArgs(method.isVarArgs());
         symbol.setConstructor(method.isConstructor());
         symbol.setResolved(true);
+        if (method.getBody() != null) {
+            var statements = method.getBody().getStatements();
+            if (method.getParameterList().getParametersCount() == 0 && statements.length == 1
+                    && statements[0] instanceof com.intellij.psi.PsiReturnStatement returned
+                    && returned.getReturnValue() instanceof PsiReferenceExpression reference
+                    && reference.resolve() instanceof PsiField field && ownFieldReceiver(reference, method.getContainingClass(), field)
+                    && !field.hasModifierProperty(PsiModifier.STATIC))
+                symbol.setPropertyReadField(qualifiedName(field.getContainingClass()) + "#" + field.getName());
+            if (method.getParameterList().getParametersCount() == 1 && statements.length == 1
+                    && statements[0] instanceof com.intellij.psi.PsiExpressionStatement statement
+                    && statement.getExpression() instanceof com.intellij.psi.PsiAssignmentExpression assignment
+                    && assignment.getOperationTokenType() == com.intellij.psi.JavaTokenType.EQ
+                    && assignment.getLExpression() instanceof PsiReferenceExpression left
+                    && left.resolve() instanceof PsiField field && ownFieldReceiver(left, method.getContainingClass(), field)
+                    && !field.hasModifierProperty(PsiModifier.STATIC)
+                    && assignment.getRExpression() instanceof PsiReferenceExpression right
+                    && right.resolve() == method.getParameterList().getParameters()[0])
+                symbol.setPropertyWriteField(qualifiedName(field.getContainingClass()) + "#" + field.getName());
+        }
         symbol.setId(ownerName + "#" + (method.isConstructor() ? "<init>" : method.getName())
                 + "(" + String.join(",", parameters) + ")");
         PsiFile sourceFile = method.getContainingFile();
@@ -218,11 +305,22 @@ public class ProjectSymbolSnapshotBuilder {
         return symbol;
     }
 
-    private List<String> existingTestExamples(Project project, PsiClass targetClass, PsiMethod targetMethod) {
+    private boolean ownFieldReceiver(PsiReferenceExpression reference, PsiClass owner, PsiField field) {
+        PsiClass declaring = field.getContainingClass();
+        if (owner == null || declaring == null || owner != declaring && !owner.isInheritor(declaring, true)) return false;
+        PsiExpression qualifier = reference.getQualifierExpression();
+        if (qualifier == null) return true;
+        if (qualifier instanceof com.intellij.psi.PsiThisExpression self)
+            return self.getQualifier() == null || self.getQualifier().resolve() == owner;
+        if (qualifier instanceof com.intellij.psi.PsiSuperExpression parent)
+            return parent.getQualifier() == null || parent.getQualifier().resolve() == owner;
+        return false;
+    }
+
+    private List<String> existingTestExamples(Project project, PsiMethod targetMethod) {
         List<String> examples = new ArrayList<>();
         Set<String> seenFiles = new LinkedHashSet<>();
         collectTestExamples(project, targetMethod, examples, seenFiles);
-        if (examples.size() < 3) collectTestExamples(project, targetClass, examples, seenFiles);
         return examples;
     }
 
@@ -231,17 +329,19 @@ public class ProjectSymbolSnapshotBuilder {
                                      List<String> examples,
                                      Set<String> seenFiles) {
         if (target == null || examples.size() >= 3) return;
-        ReferencesSearch.search(target).forEach(reference -> {
+        var testScope = GlobalSearchScopesCore.projectTestScope(project);
+        ReferencesSearch.search(target, testScope).forEach(reference -> {
+            ProgressManager.checkCanceled();
             if (examples.size() >= 3) return false;
             PsiFile file = reference.getElement() == null ? null : reference.getElement().getContainingFile();
             if (file == null || file.getVirtualFile() == null
-                    || !ProjectFileIndex.getInstance(project).isInTestSourceContent(file.getVirtualFile())
-                    || !seenFiles.add(file.getVirtualFile().getPath())) {
+                    || !ProjectFileIndex.getInstance(project).isInTestSourceContent(file.getVirtualFile())) {
                 return true;
             }
-            PsiClass testClass = PsiTreeUtil.getParentOfType(reference.getElement(), PsiClass.class, false);
-            String text = testClass == null ? file.getText() : testClass.getText();
-            examples.add(limit(text, 8000));
+            PsiMethod testMethod = PsiTreeUtil.getParentOfType(reference.getElement(), PsiMethod.class, false);
+            if (testMethod == null) return true;
+            String identity = file.getVirtualFile().getPath() + ":" + testMethod.getTextOffset();
+            if (seenFiles.add(identity)) examples.add(RelevantTestContext.capture(testMethod));
             return true;
         });
     }
@@ -265,16 +365,8 @@ public class ProjectSymbolSnapshotBuilder {
                 if (facts.size() >= 16) break;
             }
         }
-        for (String example : examples) {
-            if (example == null) continue;
-            for (String line : example.lines().toList()) {
-                String trimmed = line.strip();
-                if (trimmed.contains("assert") || trimmed.startsWith("verify(")) {
-                    facts.add("EXISTING_TEST_ORACLE: " + limit(trimmed, 500));
-                }
-                if (facts.size() >= 32) return new ArrayList<>(facts);
-            }
-        }
+        // Whole relevant tests retain their input/setup/assertion relationship in testExamples.
+        // An isolated assert line is not an independently scoped contract.
         return new ArrayList<>(facts);
     }
 
@@ -300,7 +392,8 @@ public class ProjectSymbolSnapshotBuilder {
         if (psiClass == null) {
             return "";
         }
-        return psiClass.getQualifiedName() == null ? psiClass.getName() : psiClass.getQualifiedName();
+        String name = psiClass.getQualifiedName() == null ? psiClass.getName() : psiClass.getQualifiedName();
+        return name == null ? "" : name;
     }
 
     private String simpleType(String type) {
@@ -342,6 +435,7 @@ public class ProjectSymbolSnapshotBuilder {
         private final Map<String, TypeSymbol> types = new LinkedHashMap<>();
         private final Map<String, Set<String>> callableIds = new LinkedHashMap<>();
         private final Set<String> visitedMethods = new LinkedHashSet<>();
+        private final Set<String> enumeratedApis = new LinkedHashSet<>();
         /** 字段构造器兜底已占用的独立类型名额；addType 的预算检查会放宽这部分。 */
         private int extraFieldTypeSlots;
 
@@ -349,6 +443,25 @@ public class ProjectSymbolSnapshotBuilder {
             this.project = project;
             this.targetMethod = targetMethod;
             this.snapshot = snapshot;
+        }
+
+        /** A method accepting Object may immediately narrow it to a project-specific fixture.
+         * Index the concrete receiver, including inherited accessors, before traversing its calls. */
+        private void addInitialCastFixture() {
+            var body = targetMethod.getBody();
+            if (body == null) return;
+            var statements = body.getStatements();
+            if (statements.length == 0 || !(statements[0] instanceof PsiDeclarationStatement declaration)) return;
+            var variables = declaration.getDeclaredElements();
+            if (variables.length != 1 || !(variables[0] instanceof PsiLocalVariable local)
+                    || !(PsiUtil.skipParenthesizedExprDown(local.getInitializer()) instanceof PsiTypeCastExpression cast)
+                    || cast.getCastType() == null || !(cast.getCastType().getType() instanceof PsiClassType type)
+                    || !(PsiUtil.skipParenthesizedExprDown(cast.getOperand()) instanceof PsiReferenceExpression reference)
+                    || reference.isQualified() || !(reference.resolve() instanceof PsiParameter parameter)
+                    || parameter.getDeclarationScope() != targetMethod) return;
+            PsiClass receiver = type.resolve();
+            if (receiver != null && !(receiver instanceof PsiTypeParameter) && isProjectType(receiver))
+                addFixtureType(receiver);
         }
 
         private void collectFromMethod(PsiMethod method, int depth) {
@@ -363,6 +476,7 @@ public class ProjectSymbolSnapshotBuilder {
             Collection<PsiMethodCallExpression> calls =
                     PsiTreeUtil.findChildrenOfType(method.getBody(), PsiMethodCallExpression.class);
             for (PsiMethodCallExpression call : calls) {
+                ProgressManager.checkCanceled();
                 JavaResolveResult resolution = call.resolveMethodGenerics();
                 if (!(resolution.getElement() instanceof PsiMethod)) {
                     snapshot.getUnresolvedSymbols().add(trim(call.getText()));
@@ -370,6 +484,10 @@ public class ProjectSymbolSnapshotBuilder {
                 }
                 PsiMethod resolved = (PsiMethod) resolution.getElement();
                 PsiType actualReturnType = actualReturnType(call, resolved, resolution);
+                if (snapshot.getResolvedCalls().size() < 80) {
+                    String fact = trim(call.getText()) + " -> " + toCallable(resolved, actualReturnType).getId();
+                    if (!snapshot.getResolvedCalls().contains(fact)) snapshot.getResolvedCalls().add(fact);
+                }
                 addMethodAndRelevantOverloads(resolved, actualReturnType);
                 if (depth < MAX_REACHABLE_DEPTH && isProjectSource(resolved)) {
                     collectFromMethod(resolved, depth + 1);
@@ -377,6 +495,7 @@ public class ProjectSymbolSnapshotBuilder {
             }
 
             for (PsiNewExpression expression : PsiTreeUtil.findChildrenOfType(method.getBody(), PsiNewExpression.class)) {
+                ProgressManager.checkCanceled();
                 PsiMethod constructor = expression.resolveConstructor();
                 if (constructor == null) {
                     snapshot.getUnresolvedSymbols().add(trim(expression.getText()));
@@ -386,6 +505,7 @@ public class ProjectSymbolSnapshotBuilder {
             }
 
             for (PsiReferenceExpression reference : PsiTreeUtil.findChildrenOfType(method.getBody(), PsiReferenceExpression.class)) {
+                ProgressManager.checkCanceled();
                 PsiElement resolved = reference.resolve();
                 if (resolved instanceof PsiField) {
                     addType(PsiTypesUtil.getPsiClass(((PsiField) resolved).getType()), true);
@@ -433,6 +553,10 @@ public class ProjectSymbolSnapshotBuilder {
         private void addFixtureType(PsiClass psiClass) {
             if (psiClass == null) return;
             addType(psiClass, true);
+            // A hand-written framework double needs the inherited interface contract too.
+            // DTO getters are observation APIs, not only the setters used to arrange a fixture.
+            if (isProjectType(psiClass) || psiClass.isInterface()
+                    && !qualifiedName(psiClass).startsWith("java.")) addTargetTestApis(psiClass);
             if (!isProjectType(psiClass)) return;
             if (psiClass.isInterface() || psiClass.hasModifierProperty(PsiModifier.ABSTRACT)) {
                 addConcreteFixtureSubtypes(psiClass);
@@ -450,14 +574,17 @@ public class ProjectSymbolSnapshotBuilder {
             TypeSymbol base = types.get(qualifiedName(baseType));
             if (base == null) return;
             LinkedHashSet<String> concrete = new LinkedHashSet<>(base.getConcreteSubtypes());
-            for (PsiClass inheritor : ClassInheritorsSearch.search(baseType, baseType.getUseScope(), true)) {
-                if (types.size() >= MAX_TYPE_COUNT || concrete.size() >= 12) break;
+            var scope = baseType.getUseScope().intersectWith(GlobalSearchScope.projectScope(project));
+            ClassInheritorsSearch.search(baseType, scope, true).forEach(inheritor -> {
+                ProgressManager.checkCanceled();
+                if (types.size() >= MAX_TYPE_COUNT || concrete.size() >= 12) return false;
                 if (!isProjectType(inheritor) || inheritor.isInterface()
-                        || inheritor.hasModifierProperty(PsiModifier.ABSTRACT)) continue;
-                String subtypeName = qualifiedName(inheritor);
-                if (subtypeName.isBlank() || !concrete.add(subtypeName)) continue;
-                addType(inheritor, true);
-            }
+                        || inheritor.hasModifierProperty(PsiModifier.ABSTRACT)) return true;
+                // Anonymous/local implementations cannot be referenced by a generated test via an FQN.
+                String subtypeName = inheritor.getQualifiedName();
+                if (subtypeName != null && !subtypeName.isBlank() && concrete.add(subtypeName)) addType(inheritor, true);
+                return true;
+            });
             base.setConcreteSubtypes(new ArrayList<>(concrete));
         }
 
@@ -472,6 +599,69 @@ public class ProjectSymbolSnapshotBuilder {
             PsiFile file = psiClass.getContainingFile();
             return file != null && file.getVirtualFile() != null
                     && ProjectFileIndex.getInstance(project).isInSourceContent(file.getVirtualFile());
+        }
+
+        /** Setup and observation APIs need not be called by the method under test. */
+        private void collectStaticInitialization(PsiClass targetClass) {
+            List<PsiElement> initializers = new ArrayList<>();
+            for (PsiField field : targetClass.getFields())
+                if (field.hasModifierProperty(PsiModifier.STATIC) && field.getInitializer() != null)
+                    initializers.add(field.getInitializer());
+            for (var initializer : targetClass.getInitializers())
+                if (initializer.hasModifierProperty(PsiModifier.STATIC)) initializers.add(initializer.getBody());
+            for (PsiElement initializer : initializers) {
+                Set<PsiMethodCallExpression> calls = new LinkedHashSet<>();
+                if (initializer instanceof PsiMethodCallExpression call) calls.add(call);
+                calls.addAll(PsiTreeUtil.findChildrenOfType(initializer, PsiMethodCallExpression.class));
+                for (PsiMethodCallExpression call : calls) {
+                    JavaResolveResult resolution = call.resolveMethodGenerics();
+                    if (!(resolution.getElement() instanceof PsiMethod resolved)) {
+                        snapshot.getUnresolvedSymbols().add("static initialization: " + trim(call.getText()));
+                        continue;
+                    }
+                    addMethodAndRelevantOverloads(resolved, actualReturnType(call, resolved, resolution));
+                    PsiClass owner = resolved.getContainingClass();
+                    if (owner != null && isProjectType(owner)) {
+                        addFixtureType(owner);
+                        addTargetTestApis(owner);
+                        collectFromMethod(resolved, 1);
+                    }
+                }
+            }
+        }
+
+        private void addTargetTestApis(PsiClass targetClass) {
+            if (!enumeratedApis.add(qualifiedName(targetClass))) return;
+            List<PsiMethod> methods = new ArrayList<>();
+            if (targetClass == targetMethod.getContainingClass()) methods.add(targetMethod);
+            methods.addAll(List.of(targetClass.getMethods()));
+            methods.addAll(List.of(targetClass.getAllMethods()));
+            String targetPackage = ((PsiJavaFile) targetMethod.getContainingFile()).getPackageName();
+            for (PsiMethod method : methods) {
+                if (method.isConstructor() || method.hasModifierProperty(PsiModifier.PRIVATE)) continue;
+                PsiClass owner = method.getContainingClass();
+                if (owner == null || "java.lang.Object".equals(owner.getQualifiedName())) continue;
+                boolean samePackage = method.getContainingFile() instanceof PsiJavaFile file
+                        && targetPackage.equals(file.getPackageName());
+                if (!method.hasModifierProperty(PsiModifier.PUBLIC) && !samePackage) continue;
+                CallableSymbol api = toCallable(method, null);
+                if (owner != targetClass) {
+                    PsiSubstitutor substitution = com.intellij.psi.util.TypeConversionUtil.getSuperClassSubstitutor(
+                            owner, targetClass, PsiSubstitutor.EMPTY);
+                    api.setParameterTypes(java.util.Arrays.stream(method.getParameterList().getParameters())
+                            .map(p -> canonicalType(substitution.substitute(p.getType()))).toList());
+                    if (method.getReturnType() != null) api.setReturnType(canonicalType(substitution.substitute(method.getReturnType())));
+                    api.setId(qualifiedName(owner) + "#" + method.getName() + "(" + String.join(",", api.getParameterTypes()) + ")");
+                }
+                api.setFixtureMethod(looksLikeFixtureMethod(method));
+                addCallable(targetClass, api, false);
+            }
+            TypeSymbol collected = types.get(qualifiedName(targetClass));
+            if (collected != null) collected.setApiComplete(targetClass.isInterface() && !collected.isApiTruncated());
+            PsiClass base = targetClass.getSuperClass();
+            if (base != null && isProjectType(base) && types.size() < MAX_TYPE_COUNT) {
+                addType(base, true); addTargetTestApis(base);
+            }
         }
 
         private void addType(PsiClass psiClass, boolean includeConstructors) {
@@ -492,8 +682,15 @@ public class ProjectSymbolSnapshotBuilder {
                 TypeSymbol created = new TypeSymbol();
                 created.setQualifiedName(qualifiedName);
                 created.setKind(kind(psiClass));
+                if (psiClass.isEnum()) {
+                    created.setEnumConstants(java.util.Arrays.stream(psiClass.getFields())
+                            .filter(com.intellij.psi.PsiEnumConstant.class::isInstance)
+                            .map(PsiField::getName).filter(java.util.Objects::nonNull)
+                            .limit(TypeSymbol.ENUM_SAMPLE_LIMIT).toList());
+                }
                 created.setFinalType(psiClass.hasModifierProperty(PsiModifier.FINAL));
                 created.setAbstractType(psiClass.hasModifierProperty(PsiModifier.ABSTRACT));
+                created.setSuperTypes(java.util.Arrays.stream(psiClass.getSuperTypes()).map(t -> t.getCanonicalText()).toList());
                 created.setSealedType(psiClass.hasModifierProperty(PsiModifier.SEALED));
                 List<String> permitted = new ArrayList<>();
                 for (PsiType permittedType : psiClass.getPermitsListTypes()) {
@@ -557,12 +754,23 @@ public class ProjectSymbolSnapshotBuilder {
          * @NonNull 字段。签名与显式构造器重合时由 addCallable 的 id 去重。
          */
         private void appendLombokConstructors(PsiClass psiClass) {
-            LinkedHashSet<String> present = new LinkedHashSet<>();
+            Map<String, PsiAnnotation> present = new LinkedHashMap<>();
             for (PsiAnnotation candidate : psiClass.getAnnotations()) {
                 String name = annotationSimpleName(candidate);
-                if (LOMBOK_CONSTRUCTOR_ANNOTATIONS.contains(name)) present.add(name);
+                if (LOMBOK_CONSTRUCTOR_ANNOTATIONS.contains(name)
+                        && lombokAnnotation(candidate, name)) present.put(name, candidate);
             }
-            for (String annotation : present) {
+            for (String annotation : present.keySet()) {
+                PsiAnnotation declaration = present.get(annotation);
+                var access = declaration.findDeclaredAttributeValue("access");
+                String level = access == null ? "PUBLIC" : access.getText().substring(access.getText().lastIndexOf('.') + 1);
+                var factory = declaration.findDeclaredAttributeValue("staticName");
+                if (factory != null && factory instanceof com.intellij.psi.PsiLiteralExpression literal
+                        && literal.getValue() instanceof String name && !name.isBlank()) continue;
+                boolean samePackage = psiClass.getContainingFile() instanceof PsiJavaFile ownerFile
+                        && targetMethod.getContainingFile() instanceof PsiJavaFile targetFile
+                        && ownerFile.getPackageName().equals(targetFile.getPackageName());
+                if (level.equals("PRIVATE") || !level.equals("PUBLIC") && !samePackage) continue;
                 boolean requiredOnly = "RequiredArgsConstructor".equals(annotation);
                 boolean noArguments = "NoArgsConstructor".equals(annotation);
                 List<String> parameters = new ArrayList<>();
@@ -575,7 +783,10 @@ public class ProjectSymbolSnapshotBuilder {
                         parameters.add(canonicalType(field.getType()));
                     }
                 }
-                addCallable(psiClass, synthesizedConstructor(psiClass, parameters), true);
+                CallableSymbol inferred = synthesizedConstructor(psiClass, parameters);
+                inferred.setVisibility(level.equals("PUBLIC") ? "public" : level.equals("PROTECTED") ? "protected" : "package-private");
+                inferred.setEvidenceSource("LOMBOK_ANNOTATION");
+                addCallable(psiClass, inferred, true);
             }
         }
 
@@ -597,6 +808,17 @@ public class ProjectSymbolSnapshotBuilder {
                 if (simpleName.equals(annotationSimpleName(annotation))) return true;
             }
             return false;
+        }
+
+        private boolean lombokAnnotation(PsiAnnotation annotation, String name) {
+            PsiClass resolved = annotation.resolveAnnotationType();
+            if (resolved != null) return ("lombok." + name).equals(resolved.getQualifiedName());
+            if (annotation.getText().startsWith("@lombok." + name)) return true;
+            if (!annotation.getText().matches("(?s)@" + name + "(?:\\s|\\(|$).*")) return false;
+            if (!(annotation.getContainingFile() instanceof PsiJavaFile file) || file.getImportList() == null) return false;
+            if (PsiTreeUtil.findChildrenOfType(file, PsiClass.class).stream().anyMatch(c -> name.equals(c.getName()))) return false;
+            return java.util.Arrays.stream(file.getImportList().getImportStatements()).anyMatch(i ->
+                    ("lombok." + name).equals(i.getQualifiedName()) || i.isOnDemand() && "lombok".equals(i.getQualifiedName()));
         }
 
         private String annotationSimpleName(PsiAnnotation annotation) {
@@ -642,9 +864,12 @@ public class ProjectSymbolSnapshotBuilder {
                 return;
             }
             Set<String> ids = callableIds.computeIfAbsent(ownerName, ignored -> new LinkedHashSet<>());
-            if (!ids.add(callable.getId()) || ids.size() > MAX_METHOD_COUNT_PER_TYPE) {
+            if (ids.contains(callable.getId())) return;
+            if (ids.size() >= MAX_METHOD_COUNT_PER_TYPE) {
+                type.setApiTruncated(true);
                 return;
             }
+            ids.add(callable.getId());
             if (constructor) {
                 type.getConstructors().add(callable);
             } else {

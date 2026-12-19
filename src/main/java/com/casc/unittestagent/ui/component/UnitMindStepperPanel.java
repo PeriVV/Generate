@@ -1,145 +1,117 @@
 package com.casc.unittestagent.ui.component;
 
 import com.casc.unittestagent.model.StepStatus;
-import com.intellij.ui.JBColor;
 import com.intellij.ui.components.JBPanel;
 import com.intellij.util.ui.JBUI;
-import com.intellij.util.ui.UIUtil;
-
-import javax.swing.JButton;
-import java.awt.FlowLayout;
-import java.awt.event.ComponentAdapter;
-import java.awt.event.ComponentEvent;
+import javax.swing.*;
+import java.awt.*;
+import java.awt.event.ActionEvent;
+import java.awt.event.KeyEvent;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.function.IntConsumer;
 
-/**
- * UnitMind 步骤条组件。
- * 使用紧凑按钮模拟 Stepper，支持点击切换、当前高亮和步骤状态展示。
- */
+/** A single, keyboard-accessible row; long status text never changes the navigation height. */
 public class UnitMindStepperPanel extends JBPanel<UnitMindStepperPanel> {
-    /** 步骤按钮列表。 */
-    private final List<JButton> buttons = new ArrayList<>();
-    /** 步骤点击回调。 */
+    private final List<JToggleButton> buttons = new ArrayList<>();
+    private final String[] steps;
     private final IntConsumer onStepSelected;
-    /** 完整步骤名。 */
-    private final String[] fullSteps;
-    /** 窄窗口步骤名。 */
-    private final String[] shortSteps;
+    private StepStatus[] statuses;
+    private int currentIndex;
+    private boolean compact = true;
 
-    /**
-     * 创建步骤条。
-     *
-     * @param steps 步骤名称
-     * @param onStepSelected 步骤点击回调
-     */
     public UnitMindStepperPanel(String[] steps, IntConsumer onStepSelected) {
-        super(new UnitMindWrapLayout(FlowLayout.LEFT, 6, 4));
+        super(new GridLayout(1, steps.length, JBUI.scale(2), 0));
+        this.steps = steps.clone();
         this.onStepSelected = onStepSelected;
-        this.fullSteps = steps.clone();
-        this.shortSteps = shortSteps(steps);
-        setBorder(JBUI.Borders.empty(4, 8));
-        setBackground(UIUtil.getPanelBackground());
+        statuses = new StepStatus[steps.length];
+        Arrays.fill(statuses, StepStatus.NOT_STARTED);
+        setBorder(JBUI.Borders.empty(6, 10));
+        var group = new ButtonGroup();
         for (int i = 0; i < steps.length; i++) {
             int index = i;
-            JButton button = new JButton(steps[i]);
-            button.setFocusable(false);
-            button.setToolTipText(tooltip(steps[i]));
-            button.addActionListener(event -> this.onStepSelected.accept(index));
+            var button = new JToggleButton();
+            button.setMargin(JBUI.insets(4, 2));
+            button.addActionListener(event -> onStepSelected.accept(index));
+            bindNavigation(button, KeyEvent.VK_LEFT, -1);
+            bindNavigation(button, KeyEvent.VK_RIGHT, 1);
             buttons.add(button);
+            group.add(button);
             add(button);
         }
-        addComponentListener(new ComponentAdapter() {
-            @Override
-            public void componentResized(ComponentEvent event) {
-                revalidate();
-                repaint();
-            }
-        });
+        update(0, statuses);
     }
 
-    /**
-     * 更新步骤条状态。
-     *
-     * @param currentIndex 当前步骤索引
-     * @param statuses 每个步骤状态
-     */
     public void update(int currentIndex, StepStatus[] statuses) {
+        this.currentIndex = currentIndex;
+        for (int i = 0; i < this.statuses.length; i++)
+            this.statuses[i] = statuses == null || i >= statuses.length || statuses[i] == null
+                    ? StepStatus.NOT_STARTED : statuses[i];
+        boolean previousData = false;
         for (int i = 0; i < buttons.size(); i++) {
-            StepStatus status = statuses == null || i >= statuses.length ? StepStatus.NOT_STARTED : statuses[i];
-            JButton button = buttons.get(i);
-            button.setText(buttonText(i, status, displayName(i)));
-            button.setEnabled(status != StepStatus.NOT_STARTED || i == 0 || hasPreviousData(statuses, i));
-            button.setBackground(i == currentIndex ? new JBColor(0xDCEBFF, 0x2F3B4D) : UIUtil.getPanelBackground());
+            var button = buttons.get(i);
+            var status = this.statuses[i];
+            button.setEnabled(i == 0 || status != StepStatus.NOT_STARTED || previousData);
+            button.setSelected(i == currentIndex);
+            String description = steps[i] + " · " + status.getDisplayText();
+            button.setToolTipText(description);
+            button.getAccessibleContext().setAccessibleName((i + 1) + ". " + description);
+            button.getAccessibleContext().setAccessibleDescription(i == currentIndex ? "当前步骤" : "切换到此步骤");
+            previousData |= status == StepStatus.SUCCESS || status == StepStatus.WARNING;
         }
+        updateLabels();
         revalidate();
         repaint();
     }
 
-    /**
-     * 生成按钮文本。
-     */
-    private String buttonText(int index, StepStatus status, String name) {
-        String prefix = String.valueOf(index + 1);
-        if (status == StepStatus.SUCCESS) {
-            return prefix + " " + name;
+    @Override public void doLayout() {
+        boolean narrow = getWidth() < JBUI.scale(680);
+        if (compact != narrow) {
+            compact = narrow;
+            updateLabels();
         }
-        if (status == StepStatus.WARNING) {
-            return prefix + " " + name + " !";
-        }
-        if (status == StepStatus.RUNNING || status == StepStatus.FAILED) {
-            return prefix + " " + name + " " + status.getDisplayText();
-        }
-        return prefix + " " + name;
+        super.doLayout();
     }
 
-    private String displayName(int index) {
-        return getWidth() > 520 || index >= shortSteps.length ? fullSteps[index] : shortSteps[index];
-    }
-
-    private String[] shortSteps(String[] steps) {
-        String[] result = new String[steps.length];
-        for (int i = 0; i < steps.length; i++) {
-            result[i] = steps[i]
-                    .replace("静态分析结果", "静态分析")
-                    .replace("测试场景", "场景")
-                    .replace("Mock策略", "Mock")
-                    .replace("测试代码", "代码")
-                    .replace("写入测试文件", "写入");
-        }
-        return result;
-    }
-
-    private String tooltip(String step) {
-        switch (step) {
-            case "静态分析结果":
-                return "静态分析结果：展示方法信息、参数信息、参数约束、控制流分支和依赖调用";
-            case "测试场景":
-                return "测试场景：正常/异常/边界场景及触发条件，可直接编辑，编辑后旧测试代码会失效";
-            case "Mock策略":
-                return "Mock 策略：静态策略与可选大模型候选策略，可选择或编辑，变化后旧测试代码会失效";
-            case "测试代码":
-                return "测试代码：生成、编辑、编译校验与覆盖率闭环";
-            case "写入测试文件":
-                return "写入测试文件：选择写入模式，编译与执行门禁通过后写入目标测试类";
-            default:
-                return step;
+    private void updateLabels() {
+        for (int i = 0; i < buttons.size(); i++) {
+            String name = compact ? shortName(steps[i]) : steps[i];
+            // The current stage and warnings remain discernible without relying on color.
+            String marker = statuses[i] == StepStatus.FAILED || statuses[i] == StepStatus.WARNING ? " !" : "";
+            var button = buttons.get(i);
+            button.setText((i + 1) + " " + name + marker);
+            button.setFont(button.getFont().deriveFont(i == currentIndex ? Font.BOLD : Font.PLAIN));
         }
     }
 
-    /**
-     * 判断前置步骤是否已有数据。
-     */
-    private boolean hasPreviousData(StepStatus[] statuses, int index) {
-        if (statuses == null) {
-            return false;
-        }
-        for (int i = 0; i < index; i++) {
-            if (statuses[i] == StepStatus.SUCCESS || statuses[i] == StepStatus.WARNING) {
-                return true;
+    private static String shortName(String name) {
+        return switch (name) {
+            case "静态分析结果" -> "分析";
+            case "策略与场景", "测试场景" -> "场景";
+            case "Mock策略", "Mock 策略" -> "Mock";
+            case "测试代码" -> "代码";
+            case "写入测试文件" -> "写入";
+            default -> name;
+        };
+    }
+
+    private void bindNavigation(JToggleButton button, int keyCode, int direction) {
+        String key = "unitmind.step." + direction;
+        button.getInputMap().put(KeyStroke.getKeyStroke(keyCode, 0), key);
+        button.getActionMap().put(key, new AbstractAction() {
+            @Override public void actionPerformed(ActionEvent event) {
+                int index = buttons.indexOf(button) + direction;
+                while (index >= 0 && index < buttons.size()) {
+                    var candidate = buttons.get(index);
+                    if (candidate.isEnabled()) {
+                        candidate.requestFocusInWindow();
+                        candidate.doClick();
+                        return;
+                    }
+                    index += direction;
+                }
             }
-        }
-        return false;
+        });
     }
 }

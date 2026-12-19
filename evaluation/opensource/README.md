@@ -13,7 +13,9 @@
 
 ```bash
 # 1. 克隆并构建矩阵项目（固定 tag，可只构建指定项目；部分项目会自动选用 JDK 17）
-./evaluation/opensource/prepare-oss-matrix.sh [commons-codec|commons-io|commons-lang|commons-text|guava|jackson-databind|HikariCP]
+#    支持三种构建模式：root/standalone/reactor（Maven）与 gradle（wrapper + init 脚本导出
+#    test 运行时 classpath，产出 build/classes/java/main 与 build/unitmind.classpath）。
+./evaluation/opensource/prepare-oss-matrix.sh [commons-codec|commons-io|commons-lang|commons-text|guava|jackson-databind|jackson-core|HikariCP|mybatis-3|spring-petclinic|joda-time|gson|junit-pioneer]
 
 # 2. 运行两个自动化测试（未准备的项目自动跳过，不影响普通 ./gradlew test）
 ./gradlew test \

@@ -33,6 +33,105 @@ import java.util.ArrayList;
 import java.util.List;
 
 public class TestCodeStepPanelTest extends LightPlatformTestCase {
+    public void testMalformedModelResponseShowsFactsWithExplicitRetry() {
+        var panel = panel("class T {}", "class T {}"); var retried = new java.util.concurrent.atomic.AtomicInteger();
+        var facts = new com.casc.unittestagent.llm.FailureReviewExplanation("期望 3，实际 0", "模型未提供完整解读", "核对角色输入", true);
+        panel.showFailureReview(new com.casc.unittestagent.service.FailureReviewController.State(
+                com.casc.unittestagent.service.FailureReviewController.Phase.READY, facts, ""), retried::incrementAndGet, () -> {});
+        assertNotNull(findButton(panel, "运行事实 · AI 解读暂不可用"));
+        assertNull(findButton(panel, "本轮失败解读 · AI 辅助审阅"));
+        assertTrue(componentContainsText(panel, "期望 3，实际 0"));
+        findButton(panel, "重试解读").doClick(); assertEquals(1, retried.get()); assertEquals("class T {}", panel.getCode());
+    }
+    public void testPreflightFailureDoesNotClaimJavaCompilationRan() {
+        var validation = com.casc.unittestagent.model.ValidationResult.status(com.casc.unittestagent.model.ValidationStatus.FAILED);
+        var diagnostic = new com.casc.unittestagent.model.CompileDiagnostic("ERROR", "REFLECTION_FIELD_ACCESS_UNSAFE", "反射字段被拦截", 66, 1, "", true);
+        diagnostic.setValidationStage(com.casc.unittestagent.model.ValidationStage.SOURCE_PREFLIGHT); validation.getDiagnostics().add(diagnostic);
+        var panel = new TestCodeStepPanel(getProject(), GenerationStatus.SUCCESS, "class T {}", "class T {}", "", "",
+                validation, feedback -> {}, () -> {}, text -> {});
+        assertTrue(componentContainsText(panel, "源码预检：未通过"));
+        assertTrue(componentContainsText(panel, "尚未进入 Java 编译"));
+        assertFalse(componentContainsText(panel, "编译校验：未通过"));
+    }
+
+    public void testDependencyImportDisablesExecutionButKeepsCodeCopyAvailable() {
+        var panel = panel("class T {}", "class T {}");
+        panel.configureRunnableSelection(null, () -> {}, () -> {}, () -> {}, false);
+        panel.setDependencyImportPending();
+        assertFalse(findButton(panel, "测量覆盖率").isEnabled());
+        assertFalse(findButton(panel, "验证当前代码").isEnabled());
+        assertFalse(findButton(panel, "再次生成").isEnabled());
+        assertFalse(findButton(panel, "选择可用测试").isEnabled());
+        assertTrue(findButton(panel, "复制").isEnabled());
+    }
+
+    public void testLiveCoverageRefreshShowsMeasurementsBeforeLoopCompletes() {
+        String code = "class T {}";
+        var panel = panel(code, code);
+        var report = CoverageReport.status(CoverageStatus.RUNNING);
+        report.setPhase(CoveragePhase.IMPROVING);
+        var measured = new CoverageSnapshot(); measured.setAvailable(true);
+        measured.setLine(new CoverageMetric(3, 1)); measured.setBranch(new CoverageMetric(1, 1));
+        report.setGenerated(measured);
+        panel.updateCoverageReport(report.snapshotForDisplay());
+        assertTrue(componentContainsText(panel, "75.0%  (3/4)"));
+        assertTrue(componentContainsText(panel, "50.0%  (1/2)"));
+        assertEquals(code, panel.getCode());
+    }
+
+    public void testFailedDraftStillOffersSubsetExitWithoutPassingCompilation() {
+        String code="class T { @org.junit.jupiter.api.Test void test() {} }";
+        var panel=new TestCodeStepPanel(getProject(),GenerationStatus.FAILED,code,code,"preflight rejected","",
+                com.casc.unittestagent.model.ValidationResult.status(com.casc.unittestagent.model.ValidationStatus.FAILED),
+                feedback -> {}, () -> {}, text -> {});
+        var calls=new java.util.concurrent.atomic.AtomicInteger();
+        panel.configureRunnableSelection(null,calls::incrementAndGet,()->{},()->{},false);
+        assertEquals(code,panel.getCode());
+        assertTrue(componentContainsText(panel,"部分用例受阻"));
+        var button=findButton(panel,"选择可用测试");
+        assertTrue(button.isEnabled()); button.doClick(); assertEquals(1,calls.get());
+    }
+    public void testRepeatedSelectionDisplaysEarlierExclusionsEvenWhenCurrentBatchHasNone() {
+        var prior = new com.casc.unittestagent.model.RunnableTestSelectionReport();
+        prior.setStatus(com.casc.unittestagent.model.RunnableTestSelectionReport.Status.PASSED);
+        prior.setOriginalCode("original"); prior.setSelectedCode("retained"); prior.exclude("T#bad()", "earlier failure");
+        var next = new com.casc.unittestagent.model.RunnableTestSelectionReport();
+        next.setStatus(com.casc.unittestagent.model.RunnableTestSelectionReport.Status.PASSED);
+        next.inheritExclusions(prior.getActiveExclusionOrigins());
+        var panel = panel("retained", "retained");
+        panel.configureRunnableSelection(next, () -> {}, () -> {}, () -> {}, false);
+        assertTrue(componentContainsText(panel, "T#bad()"));
+        assertTrue(componentContainsText(panel, "earlier failure"));
+    }
+    public void testRunnableSelectionHasIndependentActionExclusionReportAndRestore() {
+        String original = "class T { /* original full batch */ }";
+        String retained = "class T { /* retained runnable tests */ }";
+        var panel = panel(original, retained);
+        var report = new com.casc.unittestagent.model.RunnableTestSelectionReport();
+        report.setStatus(com.casc.unittestagent.model.RunnableTestSelectionReport.Status.PASSED);
+        report.setOriginalCode(original); report.setSelectedCode(retained); report.setOriginalMethods(2);
+        report.setRetainedTests(List.of("T#good()")); report.exclude("T#bad()", "运行未通过：expected 1 but was 2");
+        report.setArchivePath("/test/OriginalTest.java.txt");
+        var selected = new java.util.concurrent.atomic.AtomicInteger();
+        var opened = new java.util.concurrent.atomic.AtomicInteger();
+        panel.configureRunnableSelection(report, selected::incrementAndGet, () -> panel.setCode(original), opened::incrementAndGet, false);
+        findButton(panel, "选择可用测试").doClick();
+        findButton(panel, "查看筛选前代码").doClick();
+        assertEquals(1, selected.get()); assertEquals(1, opened.get());
+        assertTrue(componentContainsText(panel, "T#bad()"));
+        assertTrue(componentContainsText(panel, "expected 1 but was 2"));
+        assertEquals(retained, panel.getCode());
+        findButton(panel, "恢复筛选前代码").doClick(); assertEquals(original, panel.getCode());
+    }
+
+    public void testRunnableSelectionCannotStartOrRestoreDuringExecution() {
+        var panel = panel("original", "retained");
+        var report = new com.casc.unittestagent.model.RunnableTestSelectionReport(); report.setOriginalCode("original");
+        panel.configureRunnableSelection(report, () -> fail("selection is running"), () -> fail("selection is running"), () -> { }, true);
+        assertFalse(findButton(panel, "选择可用测试").isEnabled());
+        assertFalse(findButton(panel, "恢复筛选前代码").isEnabled());
+    }
+
     public void testRestoreUsesOriginalGeneratedCodeAfterPanelRebuild() {
         String generated = "class SubjectTest { /* generated */ }";
         String edited = "class SubjectTest { /* edited */ }";
@@ -119,8 +218,8 @@ public class TestCodeStepPanelTest extends LightPlatformTestCase {
 
         OnePixelSplitter splitter = findComponent(panel, OnePixelSplitter.class);
         assertNotNull(splitter);
-        assertTrue("critical details should receive at least half of the view",
-                splitter.getProportion() >= 0.50f);
+        assertTrue("critical details should leave most space for the code",
+                splitter.getProportion() >= 0.40f && splitter.getProportion() < 0.50f);
         assertTrue(componentContainsText(panel, "疑似源码缺陷分析"));
         assertTrue(componentContainsText(panel, "Subject.java:42"));
         assertTrue(componentContainsText(panel, "边界分支可能返回了错误结果"));
@@ -150,7 +249,7 @@ public class TestCodeStepPanelTest extends LightPlatformTestCase {
                 "", "", null, null, report, false, true, true, true,
                 ignored -> { }, () -> { }, ignored -> { }, () -> { }, () -> { }, feedback -> { }, 0);
 
-        assertTrue(componentContainsText(panel, "分测试修复明细"));
+        assertTrue(componentContainsText(panel, "修复与自动清理明细"));
         assertTrue(componentContainsText(panel, "returnsEarly"));
         assertTrue(componentContainsText(panel, "已接受"));
         assertTrue(componentContainsText(panel, "marksStopped"));
@@ -186,45 +285,36 @@ public class TestCodeStepPanelTest extends LightPlatformTestCase {
         panel.setSize(new Dimension(320, 720));
         layoutRecursively(panel);
 
-        JButton runCoverage = findButton(panel, "运行覆盖率");
+        JButton runCoverage = findButton(panel, "测量覆盖率");
         JButton stopCoverage = findButton(panel, "停止");
         assertNotNull(runCoverage);
         assertNotNull(stopCoverage);
         assertFullyInsideParent(runCoverage);
-        assertFullyInsideParent(stopCoverage);
+        assertFalse("空闲时隐藏停止操作", stopCoverage.isVisible());
         assertTrue(SwingUtilities.convertRectangle(runCoverage.getParent(), runCoverage.getBounds(), panel).y
                 < panel.getHeight());
     }
 
-    public void testActionButtonsShareSingleWrappingRow() {
-        TestCodeStepPanel panel = panel(
-                "class SubjectTest { /* generated */ }",
-                "class SubjectTest { /* generated */ }");
-
-        JButton copy = findButton(panel, "复制");
-        JButton stop = findButton(panel, "停止");
-        assertNotNull(copy);
-        assertNotNull(stop);
-        assertSame("所有操作按钮必须在同一个自适应容器中，随窗口宽度整体换行",
-                copy.getParent(), stop.getParent());
-
-        panel.setSize(new Dimension(900, 640));
-        layoutRecursively(panel);
-        assertEquals("宽窗口下六个按钮应排成一行", 1, distinctRows(copy.getParent()));
-
-        panel.setSize(new Dimension(320, 720));
-        layoutRecursively(panel);
-        assertTrue("窄窗口下按钮应自动换行", distinctRows(copy.getParent()) > 1);
-        for (Component component : copy.getParent().getComponents()) {
-            assertFullyInsideParent(component);
+    public void testPrimaryActionsStayCompactAndSecondaryActionsRemainAvailableInMenu() {
+        TestCodeStepPanel panel = panel("class SubjectTest {}", "class SubjectTest {}");
+        JButton run = findButton(panel, "测量覆盖率");
+        JButton regenerate = findButton(panel, "再次生成");
+        assertSame(run.getParent(), regenerate.getParent());
+        com.casc.unittestagent.ui.component.ReportActionsButton more = null;
+        for (var child : run.getParent().getComponents())
+            if (child instanceof com.casc.unittestagent.ui.component.ReportActionsButton button) more = button;
+        assertNotNull(more);
+        var titles = java.util.Arrays.stream(more.menu().getComponents()).map(c -> ((javax.swing.JMenuItem)c).getText()).toList();
+        assertContainsElements(titles, "复制", "还原", "验证当前代码");
+        assertFalse(findButton(panel, "复制").getParent().isVisible());
+        for (int width : new int[]{900, 320}) {
+            panel.setSize(width, 720); layoutRecursively(panel);
+            var visible = java.util.Arrays.stream(run.getParent().getComponents()).filter(Component::isVisible).toList();
+            int top = visible.stream().mapToInt(Component::getY).max().orElse(0);
+            int bottom = visible.stream().mapToInt(c -> c.getY() + c.getHeight()).min().orElse(0);
+            assertTrue("常用操作保持一行，width=" + width + " bounds=" + visible.stream().map(Component::getBounds).toList(), top < bottom);
+            for (Component child : run.getParent().getComponents()) if (child.isVisible()) assertFullyInsideParent(child);
         }
-    }
-
-    private int distinctRows(Container rowParent) {
-        return (int) java.util.Arrays.stream(rowParent.getComponents())
-                .map(Component::getY)
-                .distinct()
-                .count();
     }
 
     public void testCoverageCardVisualizesMetricsAndGaps() {
@@ -339,9 +429,11 @@ public class TestCodeStepPanelTest extends LightPlatformTestCase {
         JButton resume = findButton(panel, "补充证据并继续修复");
         assertNotNull(resume);
         assertTrue(resume.isEnabled());
-        assertTrue(componentContainsText(panel, "证据提示"));
-        assertTrue(componentContainsText(panel, "真实期望值"));
-        assertTrue(componentContainsText(panel, "shouldDiscount"));
+        assertFalse(componentContainsText(panel, "证据提示"));
+        assertFalse(componentContainsText(panel, "shouldDiscount"));
+        var feedback = findComponent(panel, com.casc.unittestagent.ui.component.ReportDisclosurePanel.class);
+        assertNotNull(feedback);
+        assertFalse("evidence input stays collapsed until requested", visibleInTree(resume));
     }
 
     public void testEvidenceResumeButtonSubmitsFeedbackAsEvidence() {
@@ -354,6 +446,12 @@ public class TestCodeStepPanelTest extends LightPlatformTestCase {
         resume.doClick();
 
         assertEquals(List.of("期望值应为 95（PRD-3.2）"), submitted);
+    }
+
+    public void testDependencyImportAlsoBlocksCollapsedEvidenceAction() {
+        var panel = panelWithReport(evidenceRequiredReport(), false, feedback -> fail("Must wait for dependencies"));
+        panel.setDependencyImportPending();
+        assertFalse(findButton(panel, "补充证据并继续修复").isEnabled());
     }
 
     public void testEvidenceResumeButtonHiddenWhileCoverageRunning() {
@@ -389,11 +487,16 @@ public class TestCodeStepPanelTest extends LightPlatformTestCase {
         assertNotNull(resume);
         assertFalse(resume.isEnabled());
         assertTrue(resume.getToolTipText(), resume.getToolTipText().contains("上限"));
-        assertTrue(componentContainsText(panel, "证据提示"));
+        assertFalse(componentContainsText(panel, "证据提示"));
 
         // 额度内（已用 1）：按钮可用。
         assertTrue(findButton(panelWithReport(evidenceRequiredReport(), false, feedback -> { }, 1),
                 "补充证据并继续修复").isEnabled());
+    }
+
+    private boolean visibleInTree(java.awt.Component component) {
+        for (var current = component; current != null; current = current.getParent()) if (!current.isVisible()) return false;
+        return true;
     }
 
     private CoverageReport evidenceRequiredReport() {

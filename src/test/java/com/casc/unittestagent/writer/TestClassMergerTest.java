@@ -6,6 +6,127 @@ import static org.junit.Assert.assertTrue;
 
 public class TestClassMergerTest {
     @Test
+    public void replacingRegionPreservesOtherOwnersAndAssertionsInsideHumanTests() {
+        String existing = """
+                class SubjectTest {
+                    @org.junit.jupiter.api.Test void manual() {
+                        // region UnitMind generated tests for work
+                        org.junit.jupiter.api.Assertions.assertEquals(1, 1);
+                        // endregion
+                    }
+                    class Nested {
+                        // region UnitMind generated tests for work
+                        void nestedCase() {}
+                        // endregion
+                    }
+                    // region UnitMind generated tests for work
+                    void obsolete() {}
+                    // endregion
+                }
+                class OtherTest {
+                    // region UnitMind generated tests for work
+                    void otherCase() {}
+                    // endregion
+                }
+                """;
+        String merged = new TestClassMerger().merge(existing, "class SubjectTest { void fresh() {} }",
+                "work", new MergeOptions());
+        assertTrue(merged.contains("Assertions.assertEquals(1, 1)"));
+        assertTrue(merged.contains("void nestedCase()"));
+        assertTrue(merged.contains("void otherCase()"));
+        assertTrue(merged.contains("void fresh()"));
+        org.junit.Assert.assertFalse(merged.contains("void obsolete()"));
+    }
+
+    @Test
+    public void missingRegionEndCannotBorrowAnEndMarkerFromAnotherType() {
+        String existing = """
+                class SubjectTest {
+                    // region UnitMind generated tests for work
+                    void old() {}
+                }
+                class OtherTest {
+                    // endregion
+                    void keep() {}
+                }
+                """;
+        IllegalStateException failure = org.junit.Assert.assertThrows(IllegalStateException.class,
+                () -> new TestClassMerger().merge(existing, "class SubjectTest { void fresh() {} }",
+                        "work", new MergeOptions()));
+        assertTrue(failure.getMessage(), failure.getMessage().contains("缺少结束标记"));
+    }
+
+    @Test
+    public void methodMergePreservesJava17FixturesAndTestBodies() {
+        String existing = "class SubjectTest { @org.junit.jupiter.api.Test void manual() {} }";
+        String generated = """
+                class SubjectTest {
+                    record Fixture(int value) {}
+                    @org.junit.jupiter.api.Test void modern() {
+                        Fixture fixture = new Fixture(1);
+                        int answer = switch (fixture.value()) { case 1 -> 2; default -> 0; };
+                        org.junit.jupiter.api.Assertions.assertEquals(2, answer);
+                    }
+                }
+                """;
+        String merged = new TestClassMerger().merge(existing, generated, "target", new MergeOptions());
+        var type = com.casc.unittestagent.util.JavaSourceParsing.parse(merged).getClassByName("SubjectTest").orElseThrow();
+        org.junit.Assert.assertEquals(1, type.getMethodsByName("manual").size());
+        org.junit.Assert.assertEquals(1, type.getMethodsByName("modern").size());
+        assertTrue(type.getMembers().stream().anyMatch(m -> m.isRecordDeclaration()));
+    }
+
+    @Test
+    public void duplicateTestAliasesCannotCollideWithOtherGeneratedMembersInEitherOrder() {
+        String existing = "class SubjectTest { @org.junit.jupiter.api.Test void works() { int oldValue = 1; } }";
+        String duplicate = "@org.junit.jupiter.api.Test void works() { int newValue = 2; }";
+        String reserved = "@org.junit.jupiter.api.Test void works_2() { int reservedValue = 3; }";
+        for (String members : new String[]{duplicate + reserved, reserved + duplicate}) {
+            String merged = new TestClassMerger().merge(existing, "class SubjectTest { " + members + " }",
+                    "target", new MergeOptions());
+            var type = com.github.javaparser.StaticJavaParser.parse(merged).getClassByName("SubjectTest").orElseThrow();
+            org.junit.Assert.assertEquals(3, type.getMethods().size());
+            org.junit.Assert.assertEquals(3, type.getMethods().stream().map(m -> m.getSignature().asString()).distinct().count());
+            assertTrue(type.getMethodsByName("works").get(0).toString().contains("oldValue"));
+            assertTrue(type.getMethodsByName("works_2").get(0).toString().contains("reservedValue"));
+            assertTrue(type.getMethodsByName("works_3").get(0).toString().contains("newValue"));
+        }
+    }
+
+    @Test
+    public void renamedParameterizedTestKeepsItsImplicitSourceFactory() {
+        String existing = "class SubjectTest { @org.junit.jupiter.params.ParameterizedTest "
+                + "@org.junit.jupiter.params.provider.ValueSource(ints = 1) void works(int value) {} }";
+        for (String annotation : new String[]{"@MethodSource", "@MethodSource()", "@MethodSource({})", "@MethodSource(value = {})"}) {
+            String generated = "import org.junit.jupiter.params.provider.MethodSource; class SubjectTest { "
+                    + "@org.junit.jupiter.params.ParameterizedTest " + annotation
+                    + " void works(int value) { org.junit.jupiter.api.Assertions.assertEquals(2, value); } "
+                    + "static java.util.stream.Stream<Integer> works() { return java.util.stream.Stream.of(2); } }";
+            String merged = new TestClassMerger().merge(existing, generated, "target", new MergeOptions());
+            var type = com.github.javaparser.StaticJavaParser.parse(merged).getClassByName("SubjectTest").orElseThrow();
+            var renamed = type.getMethodsByName("works_2").get(0);
+            org.junit.Assert.assertEquals("works", renamed.getAnnotationByName("MethodSource").orElseThrow()
+                    .asSingleMemberAnnotationExpr().getMemberValue().asStringLiteralExpr().asString());
+            assertTrue(type.getMethodsByName("works").stream().anyMatch(m -> m.getParameters().isEmpty()));
+        }
+    }
+
+    @Test
+    public void renamingPreservesExplicitMethodSourceAndUnrelatedAnnotations() {
+        String existing = "class SubjectTest { @org.junit.jupiter.params.ParameterizedTest "
+                + "@org.junit.jupiter.params.provider.ValueSource(ints = 1) void works(int value) {} }";
+        String generated = "class SubjectTest { @org.junit.jupiter.params.ParameterizedTest "
+                + "@org.junit.jupiter.params.provider.MethodSource(\"values\") @org.junit.jupiter.api.Tag(\"retained\") "
+                + "void works(int value) { org.junit.jupiter.api.Assertions.assertEquals(2, value); } "
+                + "static java.util.stream.Stream<Integer> values() { return java.util.stream.Stream.of(2); } }";
+        String merged = new TestClassMerger().merge(existing, generated, "target", new MergeOptions());
+        var method = com.github.javaparser.StaticJavaParser.parse(merged).getClassByName("SubjectTest").orElseThrow()
+                .getMethodsByName("works_2").get(0);
+        assertTrue(method.toString().contains("@org.junit.jupiter.params.provider.MethodSource(\"values\")"));
+        assertTrue(method.toString().contains("@org.junit.jupiter.api.Tag(\"retained\")"));
+    }
+
+    @Test
     public void overloadedMethodsUseDistinctStableRegions() {
         String existing = "package sample; class SubjectTest { }";
         String generated = "package sample; class SubjectTest { @org.junit.jupiter.api.Test void generated() {} }";
@@ -146,5 +267,60 @@ public class TestClassMergerTest {
         } catch (IllegalStateException ex) {
             assertTrue(ex.getMessage().contains("方法签名冲突"));
         }
+    }
+
+    @Test
+    public void methodMergeReusesPackageVisibleMocksHelpersAndNestedTestsByStructure() {
+        String fixture = """
+                package sample;
+                class SubjectTest {
+                    @org.mockito.Mock Object repository;
+                    Object subject;
+                    @org.junit.jupiter.api.BeforeEach void setup() { subject = repository; }
+                    Object helper() { return subject; }
+                    @org.junit.jupiter.api.Nested class Cases {
+                        @org.junit.jupiter.api.Test void works() { helper(); }
+                    }
+                }
+                """;
+        var merged = new TestClassMerger().merge(fixture, fixture, "target", new MergeOptions());
+        var type = com.github.javaparser.StaticJavaParser.parse(merged).getClassByName("SubjectTest").orElseThrow();
+        org.junit.Assert.assertEquals(2, type.getFields().size());
+        org.junit.Assert.assertEquals(1, type.getMethodsByName("setup").size());
+        org.junit.Assert.assertEquals(1, type.getMethodsByName("helper").size());
+        org.junit.Assert.assertEquals(1, type.getMembers().stream().filter(m -> m.isClassOrInterfaceDeclaration()).count());
+    }
+    @Test
+    public void methodMergeBlocksChangedSharedLifecycleAndFieldFixtures() {
+        String original = "package sample; class SubjectTest { Object subject; @org.junit.jupiter.api.BeforeEach void setup() { subject = null; } }";
+        for (String changed : new String[]{original.replace("Object subject", "String subject"),
+                original.replace("subject = null", "subject = new Object()"), original.replace("void setup", "void otherSetup")}) {
+            try {
+                new TestClassMerger().merge(original, changed, "target", new MergeOptions());
+                org.junit.Assert.fail("Shared fixture conflicts must be explicit");
+            } catch (IllegalStateException expected) { assertTrue(expected.getMessage().contains("冲突")); }
+        }
+    }
+    @Test
+    public void methodMergeBlocksImportRebindingAndAddsRequiredMockitoExtension() {
+        String existing = "package sample;\nimport one.Subject;\nclass SubjectTest {}";
+        String generated = "package sample;\nimport two.Subject;\nclass SubjectTest {}";
+        try { new TestClassMerger().merge(existing, generated, "target", new MergeOptions()); org.junit.Assert.fail(); }
+        catch (IllegalStateException expected) { assertTrue(expected.getMessage().contains("import")); }
+        String code = new TestClassMerger().merge("package sample; class SubjectTest {}",
+                "package sample; @org.junit.jupiter.api.extension.ExtendWith(org.mockito.junit.jupiter.MockitoExtension.class) class SubjectTest {}",
+                "target", new MergeOptions());
+        assertTrue(code.contains("@org.junit.jupiter.api.extension.ExtendWith"));
+    }
+
+    @Test
+    public void membersGoIntoNamedTestTypeEvenWithTrailingBracesAndOtherTopLevelTypes() {
+        String existing = "package sample; class Helper {}\nclass SubjectTest { @org.junit.jupiter.api.Test void human() {} }\nclass Trailer {} // trailing }";
+        String generated = "package sample; class SubjectTest { @org.junit.jupiter.api.Test void added() {} }";
+        var code = new TestClassMerger().merge(existing, generated, "target", new MergeOptions());
+        var unit = com.github.javaparser.StaticJavaParser.parse(code);
+        org.junit.Assert.assertEquals(1, unit.getClassByName("SubjectTest").orElseThrow().getMethodsByName("added").size());
+        org.junit.Assert.assertEquals(0, unit.getClassByName("Trailer").orElseThrow().getMethods().size());
+        org.junit.Assert.assertEquals(0, unit.getClassByName("Helper").orElseThrow().getMethods().size());
     }
 }

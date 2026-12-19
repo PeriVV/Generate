@@ -9,12 +9,60 @@ import java.util.List;
  * 它与同包内的模型、生成器或 UI 组件协作，但自身只保留当前层级需要承担的职责。
  */
 public class MethodModel {
+    /** 唯一可访问构造器的直接赋值，按参数顺序保存。空列表表示没有可靠的绑定证据。 */
+    public record ConstructorBinding(String fieldName, String type) { }
+    private List<ConstructorBinding> constructorBindings = List.of();
+    public List<ConstructorBinding> getConstructorBindings() { return constructorBindings; }
+    public void setConstructorBindings(List<ConstructorBinding> value) { constructorBindings = List.copyOf(value); }
+
+    /** 被测类直接声明的成员类。测试与被测类同包，仍无法引用 private 成员类。 */
+    public record MemberClass(String name, boolean privateType) { }
+    private List<MemberClass> memberClasses = List.of();
+    public List<MemberClass> getMemberClasses() { return memberClasses; }
+    public void setMemberClasses(List<MemberClass> value) { memberClasses = List.copyOf(value); }
+
+    /** A source declaration can shadow an implicit JDK type or a wildcard import. */
+    private List<String> sourceTypeNames = List.of();
+    public List<String> getSourceTypeNames() { return sourceTypeNames; }
+    public void setSourceTypeNames(List<String> names) { sourceTypeNames = List.copyOf(names); }
+    private List<String> typeVariables = List.of();
+    public List<String> getTypeVariables() { return typeVariables; }
+    public void setTypeVariables(List<String> names) { typeVariables = List.copyOf(names); }
+
+    /** A proven stateful input. Keep source facts only, never generated stubs or a mutable AST. */
+    public record CursorInput(String parameter, boolean iterator, String delimiters, boolean keepDelimiters,
+                              String pushBack, String helper, String field, String resolver) {}
+    private CursorInput cursorInput;
+    public CursorInput getCursorInput() { return cursorInput; }
+    public void setCursorInput(CursorInput value) { cursorInput = value; }
+
+    private ValidationRules validationRules;
+    public ValidationRules getValidationRules() { return validationRules; }
+    public void setValidationRules(ValidationRules value) { validationRules = value; }
+
+    private String analysisLimitation = "";
+    public String getAnalysisLimitation() { return analysisLimitation; }
+    public void setAnalysisLimitation(String value) { analysisLimitation = value == null ? "" : value; }
+
+    private SourceExecutionPaths executionPaths = SourceExecutionPaths.EMPTY;
+    public SourceExecutionPaths getExecutionPaths() { return executionPaths; }
+    public void setExecutionPaths(SourceExecutionPaths value) { executionPaths = value; }
+
+    /** Binds source line ranges and callable identity to the source analyzed, not a later editor revision. */
+    private String analyzedSourceHash = "";
+    public String getAnalyzedSourceHash() { return analyzedSourceHash; }
+    public void setAnalyzedSourceHash(String value) { analyzedSourceHash = value == null ? "" : value; }
+
     /** 在类内稳定标识方法，参数使用擦除后类型以区分重载。 */
     private String methodId;
     /** 完整的可展示方法签名。 */
     private String signature;
     /** 被测方法是否为 static。 */
     private boolean staticMethod;
+    /** 被测主体是接口：无法实例化，@InjectMocks 必崩、直构不可行。 */
+    private boolean ownerInterface;
+    /** 被测主体是抽象类：同上，需具体实现才可测。 */
+    private boolean ownerAbstract;
     /** 源码语言标识，当前用于标明分析结果来自 Java。 */
     private String language;
     /** 生成测试类需要复用的包名，保证测试文件与被测类处于同一包上下文。 */
@@ -38,6 +86,16 @@ public class MethodModel {
     /** 被测方法声明在源文件中的起止行，覆盖率只聚合此范围。 */
     private int sourceStartLine = -1;
     private int sourceEndLine = -1;
+    /** One-based name token coordinates in the analyzed source, including same-line overloads. */
+    private int nameLine;
+    private int nameColumn;
+    private String jvmDescriptor = "";
+
+    public int getNameLine() { return nameLine; }
+    public int getNameColumn() { return nameColumn; }
+    public void setNamePosition(int line, int column) { nameLine = line; nameColumn = column; }
+    public String getJvmDescriptor() { return jvmDescriptor; }
+    public void setJvmDescriptor(String value) { jvmDescriptor = value; }
     /** 被测方法参数列表，是测试输入值生成和方法调用参数拼装的基础。 */
     private List<ParameterModel> parameters = new ArrayList<>();
     /** 从条件表达式提取出的参数约束，用于解释测试数据和分支覆盖关系。 */
@@ -68,6 +126,11 @@ public class MethodModel {
     public void setSignature(String signature) {
         this.signature = signature;
     }
+
+    public boolean isOwnerInterface() { return ownerInterface; }
+    public void setOwnerInterface(boolean value) { this.ownerInterface = value; }
+    public boolean isOwnerAbstract() { return ownerAbstract; }
+    public void setOwnerAbstract(boolean value) { this.ownerAbstract = value; }
 
     public boolean isStaticMethod() {
         return staticMethod;

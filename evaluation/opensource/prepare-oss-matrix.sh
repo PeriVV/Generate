@@ -42,6 +42,9 @@ PROJECTS=(
   "HikariCP|https://github.com/brettwooldridge/HikariCP.git|HikariCP-5.1.0||root|"
   "mybatis-3|https://github.com/mybatis/mybatis-3.git|mybatis-3.5.16||root|17"
   "spring-petclinic|https://github.com/spring-projects/spring-petclinic.git|main||root|"
+  "joda-time|https://github.com/JodaOrg/joda-time.git|v2.12.7||root|17|-Dmaven.compiler.source=8 -Dmaven.compiler.target=8"
+  "gson|https://github.com/google/gson.git|main|gson|standalone|17"
+  "junit-pioneer|https://github.com/junit-pioneer/junit-pioneer.git|main||gradle|17"
 )
 
 run_mvn() { # run_mvn <dir> <args...>
@@ -55,7 +58,7 @@ run_mvn() { # run_mvn <dir> <args...>
 
 WANTED="${1:-}"
 for entry in "${PROJECTS[@]}"; do
-  IFS='|' read -r name url tag module mode jdk <<<"$entry"
+  IFS='|' read -r name url tag module mode jdk mvn_args <<<"$entry"
   if [ -n "$WANTED" ] && [ "$WANTED" != "$name" ]; then continue; fi
   repo="$OSS_DIR/$name"
   PROJECT_JDK_HOME=""
@@ -72,8 +75,8 @@ for entry in "${PROJECTS[@]}"; do
   echo "== build $name (mode=$mode jdk=${jdk:-default})"
   case "$mode" in
     root)
-      run_mvn "$repo" -DskipTests compile dependency:build-classpath \
-        -Dmdep.outputFile=target/unitmind.classpath -Dmdep.scope=test
+      run_mvn "$repo" -DskipTests "compile" "dependency:build-classpath" \
+        -Dmdep.outputFile=target/unitmind.classpath -Dmdep.scope=test ${mvn_args:-}
       ;;
     standalone)
       run_mvn "$repo/$module" -DskipTests compile dependency:build-classpath \
@@ -84,6 +87,29 @@ for entry in "${PROJECTS[@]}"; do
       run_mvn "$repo" -DskipTests install
       run_mvn "$repo/$module" dependency:build-classpath \
         -Dmdep.outputFile=target/unitmind.classpath -Dmdep.scope=test
+      ;;
+    gradle)
+      # Gradle 项目：wrapper 编译 + init 脚本注册 unitmindClasspath 任务导出 test 运行时
+      # classpath（与 Maven test scope 输出同形态）。矩阵用例按 Gradle 布局读取
+      # build/classes/java/main 与 build/unitmind.classpath。
+      init="$(mktemp /tmp/unitmind-init.XXXXXX.gradle)"
+      cat >"$init" <<'INIT'
+allprojects {
+    plugins.withType(JavaPlugin) {
+        tasks.register('unitmindClasspath') {
+            doLast {
+                def sb = new StringBuilder()
+                sourceSets.main.output.classesDirs.each { d -> if (d.exists()) sb.append(d.absolutePath).append(File.pathSeparator) }
+                configurations.testRuntimeClasspath.resolve().each { f -> sb.append(f.absolutePath).append(File.pathSeparator) }
+                rootProject.file("build/unitmind.classpath").text = sb.toString()
+            }
+        }
+    }
+}
+INIT
+      (cd "$repo" && JAVA_HOME="$PROJECT_JDK_HOME" ./gradlew --init-script "$init" \
+        compileJava unitmindClasspath -q)
+      rm -f "$init"
       ;;
   esac
   echo "== done $name -> $repo/${module:+$module/}target/classes"

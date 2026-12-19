@@ -72,6 +72,7 @@ public class ClassTestAssembler {
         boolean pureStatic = classModel.getMethods().stream().allMatch(method -> method.isStaticMethod());
         String subjectName = lowerCamel(classModel.getClassName());
         Map<String, String> realFields = classFields(classModel);
+        String explicitConstruction = null;
 
         if (!pureStatic) {
             output.addImport("org.mockito.InjectMocks");
@@ -95,8 +96,12 @@ public class ClassTestAssembler {
             String code = item.getResult() == null || item.getResult().getGeneratedTestFile() == null
                     ? "" : item.getResult().getGeneratedTestFile().getContent();
             Candidate candidate;
+            String construction;
             try {
                 candidate = parseCandidate(code, classModel.getClassName() + "Test");
+                construction = extractRuleConstruction(classModel, item, candidate);
+                if (construction != null && explicitConstruction != null && !construction.equals(explicitConstruction))
+                    throw new IllegalArgumentException("同一被测类的构造参数不一致");
                 if (normalizeBeforeEach(candidate)) {
                     warnings.add(item.getSignature()
                             + " 候选中的 @BeforeEach 已转换为仅由本方法测试调用的 setup helper。");
@@ -110,6 +115,7 @@ public class ClassTestAssembler {
                 continue;
             }
 
+            if (construction != null) explicitConstruction = construction;
             for (ImportDeclaration declaration : candidate.unit.getImports()) {
                 String key = declaration.toString().trim();
                 if (imports.add(key)) output.addImport(declaration.clone());
@@ -165,6 +171,21 @@ public class ClassTestAssembler {
         }
 
         normalizeMockitoLifecycle(output, target, warnings);
+        if (!pureStatic && explicitConstruction != null) {
+            var subject = target.getFieldByName(subjectName).orElseThrow();
+            subject.getAnnotations().removeIf(a -> a.getName().getIdentifier().equals("InjectMocks"));
+            if (target.findAll(FieldDeclaration.class).stream().noneMatch(f -> hasAnnotation(f, "InjectMocks")))
+                output.getImports().removeIf(i -> i.getNameAsString().equals("org.mockito.InjectMocks"));
+            // MockitoExtension, if present, has already initialized the mocks before @BeforeEach.
+            var init = target.getMethods().stream().filter(this::isSharedMockitoInitializer)
+                    .filter(m -> annotationNames(m).contains("BeforeEach")).findFirst().orElseGet(() -> {
+                        output.addImport("org.junit.jupiter.api.BeforeEach");
+                        var setup = target.addMethod(uniqueTestName("prepareSubject", subjectName, methods));
+                        setup.addAnnotation("BeforeEach");
+                        return setup;
+                    });
+            init.getBody().orElseThrow().addStatement(subjectName + " = " + explicitConstruction + ";");
+        }
         sortImports(output);
         String rendered = output.toString();
         updateLineRanges(rendered, testOwners);
@@ -174,6 +195,36 @@ public class ClassTestAssembler {
         file.setFileName(classModel.getClassName() + "Test.java");
         file.setContent(rendered);
         return new AssemblyResult(file, rejected, warnings);
+    }
+
+    // Only hoist the exact assignment that can be reconstructed from production bindings and
+    // the candidate's actual @Mock fields. Never promote an arbitrary per-test setup to class scope.
+    private String extractRuleConstruction(ClassModel owner, MethodGenerationItem item, Candidate candidate) {
+        var method = owner.getMethods().stream().filter(m -> m.getMethodId() != null
+                && m.getMethodId().equals(item.getMethodId())).findFirst().orElse(null);
+        if (method == null || method.getConstructorBindings().isEmpty()) return null;
+        var expression = ExplicitMockConstruction.expression(method, dependency -> candidate.fields.stream().anyMatch(field ->
+                hasAnnotation(field, "Mock") && field.getVariables().size() == 1
+                        && field.getVariable(0).getNameAsString().equals(dependency.getFieldName())
+                        && sameType(field.getVariable(0).getType().asString(), dependency.getFieldType()))).orElse(null);
+        if (expression == null) return null;
+        for (var setup : candidate.methods) {
+            if (!annotationNames(setup).contains("BeforeEach") || setup.getBody().isEmpty()) continue;
+            var body = setup.getBody().get();
+            if (body.getStatements().size() != 2 || !body.getStatement(1).isExpressionStmt()
+                    || !(body.getStatement(1).asExpressionStmt().getExpression() instanceof AssignExpr assignment)
+                    || assignment.getOperator() != AssignExpr.Operator.ASSIGN || !assignment.getTarget().isNameExpr()
+                    || !assignment.getValue().toString().equals(expression)) continue;
+            String name = assignment.getTarget().asNameExpr().getNameAsString();
+            if (candidate.fields.stream().noneMatch(f -> isSubjectField(f, owner.getClassName())
+                    && f.getVariable(0).getNameAsString().equals(name))) continue;
+            var initializer = setup.clone();
+            initializer.getBody().orElseThrow().getStatements().remove(1);
+            if (!isSharedMockitoInitializer(initializer)) continue;
+            body.getStatements().remove(1);
+            return expression;
+        }
+        return null;
     }
 
     /**

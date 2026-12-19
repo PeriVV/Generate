@@ -14,6 +14,7 @@ public class CallableSymbol {
     private List<String> parameterTypes = new ArrayList<>();
     private String visibility = "package-private";
     private boolean staticMethod;
+    private boolean finalMethod;
     private boolean varArgs;
     private boolean constructor;
     private boolean resolved = true;
@@ -21,6 +22,25 @@ public class CallableSymbol {
     private String sourceCode = "";
     /** 是否是为构造测试 fixture 补充收集的 setter/adder/factory API。 */
     private boolean fixtureMethod;
+    private String evidenceSource = "PSI";
+    private boolean abstractMethod;
+    private List<String> typeParameters = new ArrayList<>();
+    private List<String> thrownTypes = new ArrayList<>();
+    private String propertyReadField = "";
+    private String propertyWriteField = "";
+    public String getPropertyReadField() { return propertyReadField; }
+    public void setPropertyReadField(String value) { propertyReadField = value; }
+    public String getPropertyWriteField() { return propertyWriteField; }
+    public void setPropertyWriteField(String value) { propertyWriteField = value; }
+    public List<String> getThrownTypes() { return thrownTypes; }
+    public void setThrownTypes(List<String> values) { thrownTypes = new ArrayList<>(values); }
+
+    public String getEvidenceSource() { return evidenceSource; }
+    public void setEvidenceSource(String value) { evidenceSource = value == null ? "" : value; }
+    public boolean isAbstractMethod() { return abstractMethod; }
+    public void setAbstractMethod(boolean value) { abstractMethod = value; }
+    public List<String> getTypeParameters() { return typeParameters; }
+    public void setTypeParameters(List<String> values) { typeParameters = new ArrayList<>(values); }
 
     public String getId() {
         return id;
@@ -77,6 +97,9 @@ public class CallableSymbol {
     public void setStaticMethod(boolean staticMethod) {
         this.staticMethod = staticMethod;
     }
+
+    public boolean isFinalMethod() { return finalMethod; }
+    public void setFinalMethod(boolean value) { finalMethod = value; }
 
     public boolean isVarArgs() {
         return varArgs;

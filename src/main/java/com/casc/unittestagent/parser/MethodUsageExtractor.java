@@ -30,15 +30,20 @@ public class MethodUsageExtractor {
         }
 
         String methodName = targetMethod.getNameAsString();
-        int parameterCount = targetMethod.getParameters().size();
+        var overloads = classDeclaration.getMethodsByName(methodName);
         for (MethodCallExpr call : classDeclaration.findAll(MethodCallExpr.class)) {
-            if (!methodName.equals(call.getNameAsString())) {
+            if (!methodName.equals(call.getNameAsString()) || call.getScope().filter(scope -> scope.isSuperExpr()).isPresent()) {
                 continue;
             }
-            if (call.getArguments().size() != parameterCount) {
+            int arity = call.getArguments().size();
+            if (!CallContextExtractor.matchesArity(targetMethod, arity)) {
                 continue;
             }
-            usages.add(usage(classDeclaration, call));
+            var usage = usage(classDeclaration, call);
+            if (overloads.stream().anyMatch(other -> other != targetMethod && CallContextExtractor.matchesArity(other, arity))) {
+                usage.setConfidence("LOW");
+            }
+            usages.add(usage);
         }
         return usages;
     }
@@ -93,9 +98,6 @@ public class MethodUsageExtractor {
         if ("this".equals(receiver)) {
             return "this";
         }
-        if ("super".equals(receiver)) {
-            return "super";
-        }
         if (className.equals(receiver)) {
             return "class";
         }
@@ -104,10 +106,10 @@ public class MethodUsageExtractor {
 
     /**
      * 给调用关系打置信度。
-     * 直接调用、this 调用和类名限定调用基本可以认为是当前类方法；其他 receiver 可能只是同名方法。
+     * 直接调用、this 调用和类名限定调用可能是当前类方法。super 调用在筛选阶段排除。
      */
     private String confidence(String receiver, String className) {
-        if (receiver == null || receiver.isBlank() || "this".equals(receiver) || "super".equals(receiver) || className.equals(receiver)) {
+        if (receiver == null || receiver.isBlank() || "this".equals(receiver) || className.equals(receiver)) {
             return "HIGH";
         }
         return "LOW";

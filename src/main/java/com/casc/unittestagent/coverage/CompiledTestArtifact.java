@@ -12,6 +12,10 @@ import java.util.List;
 
 /** 一次临时编译的产物；关闭后递归清理临时目录。 */
 public class CompiledTestArtifact implements AutoCloseable {
+    private final com.casc.unittestagent.model.CandidateEvidence candidateEvidence;
+    public com.casc.unittestagent.model.CandidateEvidence getCandidateEvidence() { return candidateEvidence; }
+    private final com.intellij.openapi.project.Project project;
+    public com.intellij.openapi.project.Project getProject() { return project; }
     private final Path root;
     private final Path classes;
     private final String testClassName;
@@ -19,6 +23,7 @@ public class CompiledTestArtifact implements AutoCloseable {
     private final String javaExecutable;
     private final boolean previewLanguage;
     private final File workingDirectory;
+    private final TestRuntimeConfiguration runtimeConfiguration;
     private final List<File> runtimeClasspath;
     private final List<CompileDiagnostic> diagnostics;
 
@@ -33,6 +38,24 @@ public class CompiledTestArtifact implements AutoCloseable {
                          String javaExecutable, List<File> runtimeClasspath,
                          List<CompileDiagnostic> diagnostics, boolean previewLanguage,
                          File workingDirectory) {
+        this(root, classes, testClassName, targetClassName, javaExecutable, runtimeClasspath,
+                diagnostics, previewLanguage, workingDirectory, TestRuntimeConfiguration.defaults(workingDirectory));
+    }
+
+    CompiledTestArtifact(Path root, Path classes, String testClassName, String targetClassName,
+                         String javaExecutable, List<File> runtimeClasspath,
+                         List<CompileDiagnostic> diagnostics, boolean previewLanguage,
+                         File workingDirectory, TestRuntimeConfiguration runtimeConfiguration) {
+        this(root, classes, testClassName, targetClassName, javaExecutable, runtimeClasspath, diagnostics,
+                previewLanguage, workingDirectory, runtimeConfiguration, null, null);
+    }
+
+    CompiledTestArtifact(Path root, Path classes, String testClassName, String targetClassName,
+                         String javaExecutable, List<File> runtimeClasspath, List<CompileDiagnostic> diagnostics,
+                         boolean previewLanguage, File workingDirectory, TestRuntimeConfiguration runtimeConfiguration,
+                         com.casc.unittestagent.model.CandidateEvidence candidateEvidence, com.intellij.openapi.project.Project project) {
+        this.project = project;
+        this.candidateEvidence = candidateEvidence;
         this.root = root;
         this.classes = classes;
         this.testClassName = testClassName;
@@ -40,6 +63,7 @@ public class CompiledTestArtifact implements AutoCloseable {
         this.javaExecutable = javaExecutable;
         this.previewLanguage = previewLanguage;
         this.workingDirectory = workingDirectory;
+        this.runtimeConfiguration = runtimeConfiguration;
         this.runtimeClasspath = runtimeClasspath == null ? new ArrayList<>() : runtimeClasspath;
         this.diagnostics = diagnostics == null ? new ArrayList<>() : diagnostics;
     }
@@ -52,6 +76,7 @@ public class CompiledTestArtifact implements AutoCloseable {
     public String getJavaExecutable() { return javaExecutable; }
     public boolean isPreviewLanguage() { return previewLanguage; }
     public File getWorkingDirectory() { return workingDirectory; }
+    public TestRuntimeConfiguration getRuntimeConfiguration() { return runtimeConfiguration; }
     public List<File> getRuntimeClasspath() { return runtimeClasspath; }
     public List<CompileDiagnostic> getDiagnostics() { return diagnostics; }
 

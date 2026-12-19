@@ -1,0 +1,151 @@
+{
+  "schemaVersion": 1,
+  "datasetVersion": "repair-regression-v1",
+  "scope": "DETERMINISTIC_RULES",
+  "cases": [
+    {
+      "id": "import-mock",
+      "family": "MOCKITO_ANNOTATION_IMPORT",
+      "expectation": "REPAIR",
+      "source": "cases/import-mock/FixtureTest.java",
+      "baselineEvidence": "Mock",
+      "sourceKind": "HAND_AUTHORED_REGRESSION"
+    },
+    {
+      "id": "import-captor",
+      "family": "MOCKITO_ANNOTATION_IMPORT",
+      "expectation": "REPAIR",
+      "source": "cases/import-captor/FixtureTest.java",
+      "baselineEvidence": "Captor",
+      "sourceKind": "HAND_AUTHORED_REGRESSION"
+    },
+    {
+      "id": "import-injectmocks",
+      "family": "MOCKITO_ANNOTATION_IMPORT",
+      "expectation": "REPAIR",
+      "source": "cases/import-injectmocks/FixtureTest.java",
+      "baselineEvidence": "InjectMocks",
+      "sourceKind": "HAND_AUTHORED_REGRESSION"
+    },
+    {
+      "id": "import-correct",
+      "family": "MOCKITO_ANNOTATION_IMPORT",
+      "expectation": "PRESERVE",
+      "source": "cases/import-correct/FixtureTest.java",
+      "baselineEvidence": "",
+      "sourceKind": "HAND_AUTHORED_REGRESSION"
+    },
+    {
+      "id": "import-qualified",
+      "family": "MOCKITO_ANNOTATION_IMPORT",
+      "expectation": "PRESERVE",
+      "source": "cases/import-qualified/FixtureTest.java",
+      "baselineEvidence": "",
+      "sourceKind": "HAND_AUTHORED_REGRESSION"
+    },
+    {
+      "id": "import-shadowed",
+      "family": "MOCKITO_ANNOTATION_IMPORT",
+      "expectation": "PRESERVE",
+      "source": "cases/import-shadowed/FixtureTest.java",
+      "baselineEvidence": "",
+      "sourceKind": "HAND_AUTHORED_REGRESSION"
+    },
+    {
+      "id": "matcher-when",
+      "family": "MOCKITO_MATCHER_ARGUMENTS",
+      "expectation": "REPAIR",
+      "source": "cases/matcher-when/FixtureTest.java",
+      "baselineEvidence": "InvalidUseOfMatchersException",
+      "sourceKind": "HAND_AUTHORED_REGRESSION"
+    },
+    {
+      "id": "matcher-verify",
+      "family": "MOCKITO_MATCHER_ARGUMENTS",
+      "expectation": "REPAIR",
+      "source": "cases/matcher-verify/FixtureTest.java",
+      "baselineEvidence": "InvalidUseOfMatchersException",
+      "sourceKind": "HAND_AUTHORED_REGRESSION"
+    },
+    {
+      "id": "matcher-do-return",
+      "family": "MOCKITO_MATCHER_ARGUMENTS",
+      "expectation": "REPAIR",
+      "source": "cases/matcher-do-return/FixtureTest.java",
+      "baselineEvidence": "InvalidUseOfMatchersException",
+      "sourceKind": "HAND_AUTHORED_REGRESSION"
+    },
+    {
+      "id": "matcher-all-matchers",
+      "family": "MOCKITO_MATCHER_ARGUMENTS",
+      "expectation": "PRESERVE",
+      "source": "cases/matcher-all-matchers/FixtureTest.java",
+      "baselineEvidence": "",
+      "sourceKind": "HAND_AUTHORED_REGRESSION"
+    },
+    {
+      "id": "matcher-raw-values",
+      "family": "MOCKITO_MATCHER_ARGUMENTS",
+      "expectation": "PRESERVE",
+      "source": "cases/matcher-raw-values/FixtureTest.java",
+      "baselineEvidence": "",
+      "sourceKind": "HAND_AUTHORED_REGRESSION"
+    },
+    {
+      "id": "matcher-shadowed",
+      "family": "MOCKITO_MATCHER_ARGUMENTS",
+      "expectation": "PRESERVE",
+      "source": "cases/matcher-shadowed/FixtureTest.java",
+      "baselineEvidence": "",
+      "sourceKind": "HAND_AUTHORED_REGRESSION"
+    },
+    {
+      "id": "reflection-name",
+      "family": "REFLECTION_ASSERT_THROWS_WRAPS_CAUSE",
+      "expectation": "REPAIR",
+      "source": "cases/reflection-name/FixtureTest.java",
+      "baselineEvidence": "InvocationTargetException",
+      "sourceKind": "HAND_AUTHORED_REGRESSION"
+    },
+    {
+      "id": "reflection-renamed",
+      "family": "REFLECTION_ASSERT_THROWS_WRAPS_CAUSE",
+      "expectation": "REPAIR",
+      "source": "cases/reflection-renamed/FixtureTest.java",
+      "baselineEvidence": "InvocationTargetException",
+      "sourceKind": "HAND_AUTHORED_REGRESSION"
+    },
+    {
+      "id": "reflection-block",
+      "family": "REFLECTION_ASSERT_THROWS_WRAPS_CAUSE",
+      "expectation": "REPAIR",
+      "source": "cases/reflection-block/FixtureTest.java",
+      "baselineEvidence": "InvocationTargetException",
+      "sourceKind": "HAND_AUTHORED_REGRESSION"
+    },
+    {
+      "id": "reflection-correct-wrapper",
+      "family": "REFLECTION_ASSERT_THROWS_WRAPS_CAUSE",
+      "expectation": "PRESERVE",
+      "source": "cases/reflection-correct-wrapper/FixtureTest.java",
+      "baselineEvidence": "",
+      "sourceKind": "HAND_AUTHORED_REGRESSION"
+    },
+    {
+      "id": "reflection-direct",
+      "family": "REFLECTION_ASSERT_THROWS_WRAPS_CAUSE",
+      "expectation": "PRESERVE",
+      "source": "cases/reflection-direct/FixtureTest.java",
+      "baselineEvidence": "",
+      "sourceKind": "HAND_AUTHORED_REGRESSION"
+    },
+    {
+      "id": "reflection-other-invoke",
+      "family": "REFLECTION_ASSERT_THROWS_WRAPS_CAUSE",
+      "expectation": "PRESERVE",
+      "source": "cases/reflection-other-invoke/FixtureTest.java",
+      "baselineEvidence": "",
+      "sourceKind": "HAND_AUTHORED_REGRESSION"
+    }
+  ]
+}

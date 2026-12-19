@@ -2,16 +2,20 @@ package com.casc.unittestagent.llm;
 
 import com.casc.unittestagent.model.OracleAssessment;
 import com.casc.unittestagent.model.SourceBugAnalysis;
+import com.casc.unittestagent.util.OperationContext;
+import com.casc.unittestagent.util.WorkflowBudget;
 
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
+import okhttp3.ResponseBody;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -19,6 +23,7 @@ import java.util.concurrent.TimeUnit;
  */
 public class OpenAiCompatibleLlmClient implements LlmClient {
     private static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
+    private static final int ERROR_PREVIEW_BYTES = 4096;
     /**
      * 源码缺陷归因是只读分析请求，只返回结构化结论，不应输出代码；
      * 限制输出规模防止思考型模型把预算耗在长推理上。
@@ -37,21 +42,51 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
             .connectTimeout(60, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)
             .writeTimeout(60, TimeUnit.SECONDS)
+            .addNetworkInterceptor(chain -> {
+                // A synchronous call reaches this interceptor separately for each retry or follow-up.
+                var budget = WorkflowBudget.current();
+                if (budget != null) budget.modelRequest();
+                return chain.proceed(chain.request());
+            })
             .build();
 
     private final LlmConfig config;
+    private final java.util.function.BooleanSupplier cancelled;
     private final LlmPromptBuilder promptBuilder = new LlmPromptBuilder();
     private final LlmResponseParser responseParser = new LlmResponseParser();
     private final OkHttpClient httpClient;
+    private final LlmRequestTrace diagnosticTrace;
+    private final okhttp3.ConnectionPool diagnosticPool;
     private boolean loggedModelRewrite;
 
     public OpenAiCompatibleLlmClient(LlmConfig config) {
+        this(config, null);
+    }
+
+    public OpenAiCompatibleLlmClient(LlmConfig config, java.util.function.BooleanSupplier cancelled) {
+        this(config, cancelled, null);
+    }
+
+    OpenAiCompatibleLlmClient(LlmConfig config, java.util.function.BooleanSupplier cancelled, LlmRequestTrace trace) {
+        this(config, cancelled, trace, false);
+    }
+
+    OpenAiCompatibleLlmClient(LlmConfig config, java.util.function.BooleanSupplier cancelled, LlmRequestTrace trace, boolean freshConnection) {
         this.config = config;
-        this.httpClient = SHARED_HTTP_CLIENT.newBuilder()
+        this.cancelled = cancelled;
+        this.diagnosticTrace = trace;
+        this.diagnosticPool = freshConnection ? new okhttp3.ConnectionPool(0, 1, TimeUnit.SECONDS) : null;
+        var builder = SHARED_HTTP_CLIENT.newBuilder()
+                // Preserve connect/write/read timeout types. A total budget equal to one phase
+                // races the read deadline and turns SocketTimeoutException into a call timeout.
+                .callTimeout(3L * config.getTimeoutSeconds(), TimeUnit.SECONDS)
                 .connectTimeout(config.getTimeoutSeconds(), TimeUnit.SECONDS)
                 .readTimeout(config.getTimeoutSeconds(), TimeUnit.SECONDS)
-                .writeTimeout(config.getTimeoutSeconds(), TimeUnit.SECONDS)
-                .build();
+                .writeTimeout(config.getTimeoutSeconds(), TimeUnit.SECONDS);
+        if (diagnosticPool != null) builder.connectionPool(diagnosticPool);
+        // Expose first-attempt failures rather than silently hiding instability during diagnosis.
+        if (trace != null) builder.retryOnConnectionFailure(false).followRedirects(false);
+        this.httpClient = builder.build();
     }
 
     @Override
@@ -61,6 +96,27 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
         String userPrompt = promptBuilder.userPrompt(request);
         return responseParser.parse(executeChat(systemPrompt, userPrompt, effectiveMaxTokens()));
     }
+
+    @Override
+    public FailureReviewExplanation explainFailure(FailureReviewRequest request) throws Exception {
+        validateConfig();
+        var redactor = new DiagnosticRedactor(config.getApiKey());
+        request = new FailureReviewRequest(request.fingerprint(), redactor.clean(request.facts()));
+        String response;
+        try {
+            response = redactor.clean(executeChat(FailureReviewRequest.systemPrompt(), redactor.clean(request.facts()),
+                    Math.min(effectiveMaxTokens(), sourceBugAnalysisMaxTokens())));
+        } catch (LlmResponseFormatException invalid) {
+            observeFailureReviewResponse("[响应读取格式错误] " + redactor.detail(invalid.getMessage()));
+            return request.factualFallback();
+        }
+        observeFailureReviewResponse(response.substring(0, Math.min(response.length(), 6000)));
+        try { return request.normalize(FailureReviewExplanation.parse(response)); }
+        catch (LlmResponseFormatException invalid) { return request.factualFallback(); }
+    }
+
+    /** Evaluation hook: bounded and redacted response content only, never credentials or request headers. */
+    protected void observeFailureReviewResponse(String response) { }
 
     @Override
     public LlmGenerationResponse repairUnitTest(LlmGenerationRequest request) throws Exception {
@@ -74,7 +130,7 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
         validateConfig();
         return responseParser.parseCoverage(executeChat(
                 promptBuilder.coverageSystemPrompt(), promptBuilder.coveragePrompt(request),
-                effectiveMaxTokens()));
+                effectiveMaxTokens()), "COVERAGE_EXPLORATION".equals(LlmPromptBuilder.coverageTaskMode(request)));
     }
 
     @Override
@@ -123,20 +179,136 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
     }
 
     private String executeChat(String systemPrompt, String userPrompt, int maxTokens) throws IOException {
+        return extractMessageContent(executeRequest(requestBody(systemPrompt, userPrompt, maxTokens)), maxTokens);
+    }
+
+    private String executeRequest(JSONObject payload) throws IOException {
+        RequestBody postBody = RequestBody.create(payload.toString(), JSON);
+        if (diagnosticTrace != null) {
+            RequestBody original = postBody;
+            postBody = new RequestBody() {
+                @Override public MediaType contentType() { return original.contentType(); }
+                @Override public long contentLength() throws IOException { return original.contentLength(); }
+                @Override public void writeTo(okio.BufferedSink sink) throws IOException { original.writeTo(sink); }
+                @Override public boolean isOneShot() { return true; }
+            };
+        }
         Request httpRequest = new Request.Builder()
                 .url(endpointUrl())
-                .post(RequestBody.create(requestBody(systemPrompt, userPrompt, maxTokens).toString(), JSON))
+                .post(postBody)
                 .addHeader("Authorization", "Bearer " + config.getApiKey())
                 .addHeader("Content-Type", "application/json")
                 .build();
 
-        try (Response response = httpClient.newCall(httpRequest).execute()) {
-            String body = response.body() == null ? "" : response.body().string();
+        var operation = OperationContext.capture(cancelled);
+        operation.checkCancelled();
+        var trace = diagnosticTrace == null ? new LlmRequestTrace(null) : diagnosticTrace;
+        var call = httpClient.newBuilder().eventListener(trace).build().newCall(httpRequest);
+        boolean completed = false;
+        try (var lease = com.casc.unittestagent.util.WorkLimits.model(cancelled);
+             var registration = operation.watch(call::cancel); Response response = executeBudgeted(call)) {
+            operation.checkCancelled();
+            ResponseBody observedBody = response.body() == null ? null : observedBody(response.body(), trace,
+                    response.header("Content-Type", "").toLowerCase(java.util.Locale.ROOT).contains("text/event-stream"));
             if (!response.isSuccessful()) {
-                throw new IOException("LLM request failed: " + response.code() + " " + response.message() + responseSnippet(body));
+                var budget = WorkflowBudget.current();
+                boolean terminal = budget != null && (response.code() == 401
+                        || response.code() == 403 || response.code() == 407);
+                // These headers alone end the workflow, even if the gateway never sends its body.
+                String body = terminal ? "" : errorPreview(observedBody, operation);
+                var redactor = new DiagnosticRedactor(config.getApiKey());
+                // The cause is logged by callers too; sanitize before constructing either exception.
+                var failure = new IOException(redactor.clean("LLM request failed: " + response.code() + " "
+                        + response.message() + responseSnippet(body)));
+                var diagnosis = LlmFailureDiagnosis.classify(failure, trace.snapshot());
+                String message = "[" + diagnosis.code() + "] " + redactor.detail(failure.getMessage())
+                        + "；" + diagnosis.advice() + " 请求 ID：" + redactor.detail(trace.snapshot().requestId());
+                if (terminal) budget.stopForModelFailure(message);
+                throw new IOException(message, failure);
             }
-            return extractMessageContent(body, maxTokens);
+            if (observedBody == null) { completed = true; return ""; }
+            String type = response.header("Content-Type", "").toLowerCase(java.util.Locale.ROOT);
+            if (type.contains("text/event-stream")) {
+                String body = new ChatCompletionStream(trace::sseEvent, new DiagnosticRedactor(config.getApiKey()))
+                        .read(observedBody.source(), operation::checkCancelled);
+                operation.checkCancelled();
+                completed = true;
+                return body;
+            }
+            String body = observedBody.string();
+            operation.checkCancelled();
+            trace.jsonCompletion(body);
+            completed = true;
+            return body;
+        } catch (IOException ex) {
+            operation.checkCancelled();
+            if (ex instanceof java.io.InterruptedIOException
+                    && (ex instanceof java.net.SocketTimeoutException || "timeout".equalsIgnoreCase(ex.getMessage()))) {
+                var snapshot = trace.snapshot();
+                var diagnosis = LlmFailureDiagnosis.classify(ex, snapshot);
+                String message = "[" + diagnosis.code() + "] 大模型请求超时：" + snapshot.stage().label + "，已用 "
+                        + snapshot.elapsedMs() / 1000 + " 秒；"
+                        + "读写空闲上限 " + config.getTimeoutSeconds() + " 秒，单次总上限 "
+                        + 3L * config.getTimeoutSeconds() + " 秒；"
+                        + (config.isStreaming() ? "已请求流式返回。" : "当前使用非流式返回。")
+                        + "连接测试仅验证小请求；长代码/推理可能更慢。"
+                        + diagnosis.advice() + " 请求 ID：" + new DiagnosticRedactor(config.getApiKey()).detail(snapshot.requestId());
+                java.io.InterruptedIOException explained = ex instanceof java.net.SocketTimeoutException
+                        ? new java.net.SocketTimeoutException(message) : new java.io.InterruptedIOException(message);
+                explained.initCause(ex);
+                throw explained;
+            }
+            throw ex;
+        } finally {
+            trace.finish(completed);
+            if (diagnosticPool != null) diagnosticPool.evictAll();
         }
+    }
+
+    private String errorPreview(ResponseBody body, OperationContext operation) throws IOException {
+        if (body == null) return "";
+        var source = body.source();
+        try {
+            source.request(ERROR_PREVIEW_BYTES);
+        } catch (IOException incomplete) {
+            // A truncated diagnostic body cannot invalidate an HTTP status we already received.
+            operation.checkCancelled();
+        }
+        var buffer = source.buffer();
+        var charset = body.contentType() == null ? StandardCharsets.UTF_8
+                : body.contentType().charset(StandardCharsets.UTF_8);
+        return buffer.readString(Math.min(buffer.size(), ERROR_PREVIEW_BYTES), charset);
+    }
+
+    private Response executeBudgeted(okhttp3.Call call) throws IOException {
+        var budget = WorkflowBudget.current();
+        if (budget != null) {
+            budget.checkModelRequestAvailable();
+            long remaining = budget.remainingNanos();
+            long configured = call.timeout().timeoutNanos();
+            call.timeout().timeout(configured == 0 ? remaining : Math.min(configured, remaining), TimeUnit.NANOSECONDS);
+        }
+        return call.execute();
+    }
+
+    private ResponseBody observedBody(ResponseBody body, LlmRequestTrace trace, boolean streaming) {
+        long limit = (streaming ? 64L : 8L) * 1024 * 1024;
+        var observed = okio.Okio.buffer(new okio.ForwardingSource(body.source()) {
+            private long count;
+            @Override public long read(okio.Buffer sink, long byteCount) throws IOException {
+                long read = super.read(sink, byteCount);
+                if (read > 0) {
+                    count += read; trace.bodyBytes(read);
+                    if (count > limit) throw new LlmResponseFormatException("大模型响应超过大小限制。");
+                }
+                return read;
+            }
+        });
+        return new ResponseBody() {
+            @Override public MediaType contentType() { return body.contentType(); }
+            @Override public long contentLength() { return body.contentLength(); }
+            @Override public okio.BufferedSource source() { return observed; }
+        };
     }
 
     @Override
@@ -146,23 +318,8 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
 
     public String testConnection() throws Exception {
         validateConfig();
-        JSONObject body = testConnectionBody();
-        Request httpRequest = new Request.Builder()
-                .url(endpointUrl())
-                .post(RequestBody.create(body.toString(), JSON))
-                .addHeader("Authorization", "Bearer " + config.getApiKey())
-                .addHeader("Content-Type", "application/json")
-                .build();
-        try (Response response = httpClient.newCall(httpRequest).execute()) {
-            String responseBody = response.body() == null ? "" : response.body().string();
-            if (!response.isSuccessful()) {
-                throw new IOException("LLM request failed: " + response.code() + " " + response.message() + responseSnippet(responseBody));
-            }
-            // 连通性判定只关心 HTTP 200 + 合法的 chat 响应结构：
-            // finish_reason=length 仅说明探测预算小，连接本身是通的，不应按生成截断报错。
-            String content = connectivityReply(responseBody);
-            return content == null || content.isBlank() ? "连接成功。" : "连接成功：" + content.trim();
-        }
+        String content = connectivityReply(executeRequest(testConnectionBody()));
+        return content == null || content.isBlank() ? "连接成功。" : "连接成功：" + content.trim();
     }
 
     /**
@@ -177,7 +334,8 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
                 .put("content", "You are a connectivity checker. Always reply in JSON."));
         messages.put(new JSONObject().put("role", "user")
                 .put("content", "Reply with {\"status\":\"ok\"} only."));
-        boolean thinkingCapable = config.isThinkingMode() || isHostedThirdPartyModel();
+        boolean thinkingCapable = config.isThinkingMode() || isHostedThirdPartyModel()
+                || modelName().toLowerCase(java.util.Locale.ROOT).contains("minimax");
         JSONObject body = new JSONObject()
                 .put("model", modelName())
                 .put("messages", messages)
@@ -195,6 +353,7 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
         } catch (org.json.JSONException ex) {
             throw new LlmResponseFormatException("大模型响应不是合法 JSON：" + responseSnippet(body));
         }
+        rejectProviderError(root);
         JSONArray choices = root.optJSONArray("choices");
         if (choices == null || choices.length() == 0) {
             throw new LlmResponseFormatException("大模型响应中没有 choices。");
@@ -203,12 +362,7 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
         if (message == null) {
             return "";
         }
-        Object content = message.opt("content");
-        if (content instanceof String) {
-            return (String) content;
-        }
-        // 分段 content 等复杂结构对连通性探测不重要，空文本等价于“连接成功”。
-        return "";
+        return ChatCompletionStream.text(message.opt("content"));
     }
 
     JSONObject requestBody(String systemPrompt, String userPrompt) {
@@ -229,6 +383,7 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
     }
 
     private void applyProviderOptions(JSONObject body) {
+        if (config.isStreaming()) body.put("stream", true);
         // 百炼上的第三方模型（如 MiniMax/MiniMax-M2.7）参数透传给原厂：
         // enable_thinking 与 response_format 是 Qwen 家族参数，第三方思考模型可能直接拒绝。
         // 最小请求体最稳；思考内容由 extractMessageContent 的 reasoning_content 分支兜底。
@@ -263,18 +418,21 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
         if (isDashScope() && isHostedThirdPartyModel()) {
             return false;
         }
-        String url = config.getApiUrl() == null ? "" : config.getApiUrl().toLowerCase();
-        return isDashScope() || isDeepSeek() || url.contains("api.openai.com/");
+        return isDashScope() || isDeepSeek() || hasEndpointHost("api.openai.com");
     }
 
     private boolean isDashScope() {
-        String url = config.getApiUrl() == null ? "" : config.getApiUrl().toLowerCase();
-        return url.contains("dashscope.aliyuncs.com/");
+        return hasEndpointHost("dashscope.aliyuncs.com");
     }
 
     private boolean isDeepSeek() {
-        String url = config.getApiUrl() == null ? "" : config.getApiUrl().toLowerCase();
-        return url.contains("api.deepseek.com");
+        return hasEndpointHost("api.deepseek.com");
+    }
+
+    private boolean hasEndpointHost(String host) {
+        String url = config.getApiUrl();
+        okhttp3.HttpUrl parsed = url == null ? null : okhttp3.HttpUrl.parse(url.trim());
+        return parsed != null && host.equals(parsed.host());
     }
 
     /**
@@ -306,17 +464,15 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
         if (url.isEmpty()) {
             return url;
         }
-        int schemeEnd = url.indexOf("://");
-        int pathStart = schemeEnd < 0 ? 0 : url.indexOf('/', schemeEnd + 3);
-        if (pathStart < 0) {
-            return url + "/chat/completions";
-        }
-        String path = url.substring(pathStart);
+        okhttp3.HttpUrl parsed = okhttp3.HttpUrl.parse(url);
+        if (parsed == null) return url; // Request.Builder retains the existing invalid-address error.
+        String path = parsed.encodedPath();
         if (path.matches("/+")) {
-            return url.substring(0, pathStart) + "/chat/completions";
+            return parsed.newBuilder().encodedPath("/chat/completions").build().toString();
         }
         if (path.matches(".*/v1/?")) {
-            return url.replaceAll("/+$", "") + "/chat/completions";
+            return parsed.newBuilder().encodedPath(path.replaceAll("/+$", "") + "/chat/completions")
+                    .build().toString();
         }
         return url;
     }
@@ -333,6 +489,7 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
             // 网关返回 200 + HTML 时不应抛裸 org.json 异常，统一按响应格式错误分类。
             throw new LlmResponseFormatException("大模型响应不是合法 JSON：" + responseSnippet(body));
         }
+        rejectProviderError(root);
         JSONArray choices = root.optJSONArray("choices");
         if (choices == null || choices.length() == 0) {
             throw new LlmResponseFormatException("大模型响应中没有 choices。");
@@ -355,25 +512,8 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
             if (!legacyText.isBlank()) return legacyText;
             throw new LlmResponseFormatException("大模型响应中没有 message。");
         }
-        Object content = message.opt("content");
-        if (content instanceof String && !((String) content).isBlank()) return (String) content;
-        if (content instanceof JSONArray) {
-            StringBuilder joined = new StringBuilder();
-            JSONArray parts = (JSONArray) content;
-            for (int index = 0; index < parts.length(); index++) {
-                Object part = parts.opt(index);
-                String value = textPart(part);
-                if (!value.isBlank()) {
-                    if (joined.length() > 0) joined.append('\n');
-                    joined.append(value);
-                }
-            }
-            if (joined.length() > 0) return joined.toString();
-        }
-        if (content instanceof JSONObject) {
-            String value = textPart(content);
-            if (!value.isBlank()) return value;
-        }
+        String content = ChatCompletionStream.text(message.opt("content"));
+        if (!content.isBlank()) return content;
         String legacyText = choice.optString("text", "");
         if (!legacyText.isBlank()) return legacyText;
         if (!message.optString("reasoning_content", "").isBlank()) {
@@ -382,14 +522,22 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
         return "";
     }
 
-    private String textPart(Object part) {
-        if (part instanceof String) return (String) part;
-        if (!(part instanceof JSONObject)) return "";
-        JSONObject object = (JSONObject) part;
-        Object text = object.opt("text");
-        if (text instanceof String) return (String) text;
-        if (text instanceof JSONObject) return ((JSONObject) text).optString("value", "");
-        return object.optString("content", "");
+    private void rejectProviderError(JSONObject root) {
+        String code = "", detail = "";
+        boolean failed = root.has("error") && !root.isNull("error");
+        if (failed) {
+            JSONObject error = root.optJSONObject("error");
+            code = error == null ? "provider_error" : error.optString("code", error.optString("type", "provider_error"));
+            detail = error == null ? String.valueOf(root.opt("error")) : error.optString("message", "服务返回 error 对象");
+        }
+        var base = root.optJSONObject("base_resp");
+        if (!failed && base != null && base.optInt("status_code", 0) != 0) {
+            failed = true; code = String.valueOf(base.optInt("status_code")); detail = base.optString("status_msg", "服务返回非零状态");
+        }
+        if (failed) {
+            var redactor = new DiagnosticRedactor(config.getApiKey());
+            throw new LlmProviderResponseException(redactor.detail(code), redactor.detail(detail));
+        }
     }
 
     private void validateConfig() {
@@ -408,7 +556,8 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
         if (body == null || body.isBlank()) {
             return "";
         }
-        String compact = body.replace('\n', ' ').replace('\r', ' ').trim();
+        String compact = new DiagnosticRedactor(config.getApiKey()).clean(body)
+                .replace('\n', ' ').replace('\r', ' ').trim();
         return "，响应：" + compact.substring(0, Math.min(300, compact.length()));
     }
 }

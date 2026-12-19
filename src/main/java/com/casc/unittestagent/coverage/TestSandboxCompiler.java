@@ -2,9 +2,6 @@ package com.casc.unittestagent.coverage;
 
 import com.casc.unittestagent.model.CompileDiagnostic;
 import com.casc.unittestagent.model.GeneratedTestFile;
-import com.intellij.openapi.compiler.CompilationException;
-import com.intellij.openapi.compiler.CompilerManager;
-import com.intellij.openapi.compiler.CompilerMessageCategory;
 
 import java.io.File;
 import java.io.IOException;
@@ -17,14 +14,49 @@ import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 /** 将当前被测源码和某个候选测试类编译到独立临时目录。 */
 public class TestSandboxCompiler {
+    private static final com.intellij.openapi.diagnostic.Logger LOG =
+            com.intellij.openapi.diagnostic.Logger.getInstance(TestSandboxCompiler.class);
+    private final java.util.function.BooleanSupplier cancelled;
+
+    public TestSandboxCompiler() { this(null); }
+    public TestSandboxCompiler(java.util.function.BooleanSupplier cancelled) { this.cancelled = cancelled; }
+
+    public CompiledTestArtifact compileGeneratedCandidate(ProjectTestEnvironment environment, GeneratedTestFile testFile,
+            String code, String target, List<String> sources, java.util.function.BooleanSupplier cancelled) {
+        return new TestSandboxCompiler(cancelled).compileGeneratedCandidate(environment, testFile, code, target, sources);
+    }
+
+    public CompiledTestArtifact compile(ProjectTestEnvironment environment, GeneratedTestFile testFile,
+            String code, String target, java.util.function.BooleanSupplier cancelled) {
+        return new TestSandboxCompiler(cancelled).compile(environment, testFile, code, target);
+    }
+
+    public CompiledTestArtifact compileGeneratedCandidate(ProjectTestEnvironment environment, GeneratedTestFile testFile,
+                                                           String code, String target, List<String> sources) {
+        List<CompileDiagnostic> diagnostics = new ArrayList<>(MockWiringAnalyzer.preflight(sources, code));
+        diagnostics.addAll(SpringFixtureAnalyzer.preflight(sources, code));
+        if (!diagnostics.isEmpty()) return new CompiledTestArtifact(null, null, "", target, "", List.of(), diagnostics);
+        return compile(environment, testFile, code, target);
+    }
+
     public CompiledTestArtifact compile(ProjectTestEnvironment environment,
                                         GeneratedTestFile testFile,
                                         String testCode,
                                         String targetClassName) {
+        try (var lease = com.casc.unittestagent.util.WorkLimits.local(environment == null ? null : environment.project, cancelled)) {
+            return compileLimited(environment, testFile, testCode, targetClassName);
+        }
+    }
+
+    private CompiledTestArtifact compileLimited(ProjectTestEnvironment environment, GeneratedTestFile testFile,
+                                                 String testCode, String targetClassName) {
+        var operation = com.casc.unittestagent.util.OperationContext.capture(cancelled);
+        operation.checkCancelled();
         Path root = null;
         List<CompileDiagnostic> diagnostics = new ArrayList<>();
         try {
@@ -33,6 +65,8 @@ public class TestSandboxCompiler {
                 if (diagnostics.isEmpty()) diagnostics.add(environmentError("PROJECT_CONTEXT_MISSING", "缺少测试编译环境。"));
                 return new CompiledTestArtifact(null, null, "", targetClassName, "", Collections.emptyList(), diagnostics);
             }
+            var evidence = CandidateEvidenceFactory.capture(environment, value(testCode));
+            operation.checkCancelled();
             root = Files.createTempDirectory("unitmind-coverage-");
             Path sourceRoot = root.resolve("source");
             Path classes = root.resolve("classes");
@@ -72,68 +106,37 @@ public class TestSandboxCompiler {
                         targetClassName, environment.javaExecutable, Collections.emptyList(), diagnostics);
             }
 
-            Path targetSource = packageDirectory(sourceRoot, environment.sourcePackage)
+            Path productionRoot = environment.productionCompilation == null ? sourceRoot : root.resolve("production-source");
+            Path targetSource = packageDirectory(productionRoot, environment.sourcePackage)
                     .resolve(environment.sourceFileName);
             Files.createDirectories(targetSource.getParent());
             if (!targetSource.equals(testSource)) {
                 Files.writeString(targetSource, environment.sourceText, StandardCharsets.UTF_8);
             }
 
-            List<File> sourcePath = new ArrayList<>(environment.sourcePath);
-            sourcePath.add(sourceRoot.toFile());
-            List<File> sources = new ArrayList<>();
-            for (File dependency : ProjectSourceDependencyResolver.resolve(
-                    environment.sourcePath, environment.sourceText, testCode)) {
-                if (!ProjectSourceDependencyResolver.isSourceFile(dependency,
-                        environment.sourcePath, environment.sourcePackage, environment.sourceFileName)
-                        && !ProjectSourceDependencyResolver.isSourceFile(dependency,
-                        environment.sourcePath, testPackage, testFileName)) {
-                    sources.add(dependency);
-                }
-            }
-            sources.add(targetSource.toFile());
-            sources.add(testSource.toFile());
-            try {
-                CompilerManager.getInstance(environment.project).compileJavaCode(
-                        compilerOptions(environment),
-                        environment.platformClasspath,
-                        environment.classpath,
-                        Collections.emptyList(),
-                        environment.modulePath,
-                        sourcePath,
-                        sources,
-                        classes.toFile());
-            } catch (CompilationException ex) {
-                diagnostics.addAll(diagnostics(
-                        ex, testCode, environment.sourceText, testSource, targetSource));
-            }
-
-            // CompilerManager may report success while satisfying references from project outputs
-            // without emitting one or both explicitly supplied sources into the sandbox. Coverage
-            // must execute this round's exact target and test code, so verify both class files and
-            // use the module JDK compiler as a deterministic fallback.
             String testFqn = qualifiedName(testPackage, testSimpleName);
-            if (diagnostics.isEmpty()
-                    && (!classExists(classes, targetClassName) || !classExists(classes, testFqn))) {
-                CompileDiagnostic fallbackDiagnostic = compileSandboxWithModuleJdk(
-                        environment, sourceRoot, classes, targetSource, testSource,
-                        targetClassName, testFqn);
-                if (fallbackDiagnostic != null) diagnostics.add(fallbackDiagnostic);
+            if (environment.productionCompilation != null) {
+                diagnostics.addAll(compileSourceSets(environment, productionRoot, sourceRoot, classes,
+                        targetSource, testSource, targetClassName, testFqn));
+            } else {
+                compileJointly(environment, root, sourceRoot, classes, targetSource, testSource, testCode,
+                        targetClassName, testFqn, testPackage, testFileName, diagnostics);
             }
-
+            if (!CandidateEvidenceFactory.isCurrent(environment.project, evidence))
+                diagnostics.add(environmentError("VERIFICATION_INPUT_CHANGED", "编译期间 SDK、依赖或构建配置已变化，请重新验证。"));
             List<File> runtime = new ArrayList<>();
             runtime.add(classes.toFile());
             runtime.addAll(environment.getRuntimeClasspath());
             return new CompiledTestArtifact(root, classes, testFqn, targetClassName,
                     environment.javaExecutable, runtime, diagnostics, environment.previewLanguage,
-                    environment.workingDirectory);
+                    environment.workingDirectory, environment.getRuntimeConfiguration(), evidence, environment.project);
         } catch (IOException ex) {
             diagnostics.add(environmentError("TEMP_IO_FAILURE", safeMessage(ex)));
             return new CompiledTestArtifact(root, root == null ? null : root.resolve("classes"), "",
                     targetClassName, environment == null ? "" : environment.javaExecutable,
                     Collections.emptyList(), diagnostics);
         } catch (RuntimeException | Error ex) {
-            // 取消（ProcessCanceledException）或 IDE 编译器异常发生时调用方拿不到 artifact，
+            // 取消（ProcessCanceledException）或编译异常发生时调用方拿不到 artifact，
             // try-with-resources 无从清理；必须在此删除沙箱目录后原样抛出，避免 unitmind-coverage-* 泄漏。
             if (root != null) {
                 CompiledTestArtifact.deleteRecursively(root);
@@ -142,50 +145,131 @@ public class TestSandboxCompiler {
         }
     }
 
-    private List<CompileDiagnostic> diagnostics(CompilationException ex,
-                                                String testCode,
-                                                String targetCode,
-                                                Path testSource,
-                                                Path targetSource) {
-        List<CompileDiagnostic> result = new ArrayList<>();
-        for (CompilationException.Message message : ex.getMessages()) {
-            if (message.getCategory() != CompilerMessageCategory.ERROR) continue;
-            String text = value(message.getText());
-            String url = message.getUrl();
-            boolean targetFailure = sourceMatches(url, targetSource)
-                    || (!sourceMatches(url, testSource) && mentionsFile(text, targetSource));
-            Path diagnosticSource = targetFailure ? targetSource : testSource;
-            result.add(new CompileDiagnostic("ERROR", diagnosticCode(text), sanitize(text),
-                    message.getLine(), message.getColumn(),
-                    sourceLine(targetFailure ? targetCode : testCode, message.getLine()),
-                    !targetFailure && isRepairable(text),
-                    targetFailure ? "TARGET_SOURCE" : "TEST_SOURCE",
-                    diagnosticSource == null ? "" : diagnosticSource.getFileName().toString()));
+    private void compileJointly(ProjectTestEnvironment environment, Path root, Path sourceRoot, Path classes,
+                                Path targetSource, Path testSource, String testCode, String targetClassName,
+                                String testFqn, String testPackage, String testFileName, List<CompileDiagnostic> diagnostics) throws IOException {
+        List<File> sources = new ArrayList<>();
+        for (File dependency : ProjectSourceDependencyResolver.resolve(
+                environment.sourcePath, environment.sourceText, testCode)) {
+            if (!ProjectSourceDependencyResolver.isSourceFile(dependency,
+                    environment.sourcePath, environment.sourcePackage, environment.sourceFileName)
+                    && !ProjectSourceDependencyResolver.isSourceFile(dependency,
+                    environment.sourcePath, testPackage, testFileName)) {
+                sources.add(copySourceToSandbox(dependency, sourceRoot));
+            }
         }
-        if (result.isEmpty()) {
-            result.add(new CompileDiagnostic(
-                    "ERROR", "JAVA_COMPILE", safeMessage(ex), -1, -1, "", false, "UNKNOWN", ""));
-        }
-        return result;
+        com.casc.unittestagent.util.OperationContext.capture(cancelled).checkCancelled();
+        sources.add(targetSource.toFile());
+        sources.add(testSource.toFile());
+        // CompilerManager selects a build-process SDK independently of this module's SDK.
+        // Compile and execute with the same selected JDK, including its API and processors,
+        // and require fresh bytecode for both explicitly supplied sources.
+        diagnostics.addAll(runModuleJavac(environment, sourceRoot, classes,
+                explicitSources(environment, List.of(targetSource, testSource), sourceRoot),
+                List.of(targetClassName, testFqn), true, true));
+        com.casc.unittestagent.util.OperationContext.capture(cancelled).checkCancelled();
+
+        isolateCascadingSourceErrors(environment, root, targetSource, testSource,
+                targetClassName, sources, diagnostics);
     }
 
-    private List<String> compilerOptions(ProjectTestEnvironment environment) {
-        List<String> options = new ArrayList<>();
-        Collections.addAll(options, "-encoding", "UTF-8", "-g");
-        if (environment.languageFeature > 0) {
-            String feature = Integer.toString(environment.languageFeature);
-            Collections.addAll(options, "-source", feature, "-target", feature);
+    private List<CompileDiagnostic> compileSourceSets(ProjectTestEnvironment environment, Path productionRoot,
+            Path testRoot, Path classes, Path targetSource, Path testSource, String targetClass, String testClass) throws IOException {
+        var production = environment.productionCompilation;
+        var productionSources = new LinkedHashSet<Path>();
+        productionSources.add(targetSource);
+        var projectFiles = com.intellij.openapi.application.ReadAction.compute(() -> {
+            var index = com.intellij.openapi.roots.ProjectFileIndex.getInstance(environment.project);
+            var compiler = com.intellij.compiler.CompilerConfiguration.getInstance(environment.project);
+            var files = com.intellij.psi.search.FileTypeIndex.getFiles(com.intellij.ide.highlighter.JavaFileType.INSTANCE,
+                    com.intellij.psi.search.GlobalSearchScope.moduleScope(production.module));
+            var snapshot = new java.util.LinkedHashMap<Path, Path>();
+            for (var file : files) {
+                var source = index.getSourceRootForFile(file);
+                if (source != null && production.sourcePath.contains(com.intellij.openapi.vfs.VfsUtilCore.virtualToIoFile(source))
+                        && !compiler.isExcludedFromCompilation(file)) snapshot.put(file.toNioPath(), source.toNioPath());
+            }
+            return snapshot;
+        });
+        var snapshotRoots = new java.util.HashMap<Path, Path>();
+        for (var file : projectFiles.entrySet()) {
+            com.casc.unittestagent.util.OperationContext.capture(cancelled).checkCancelled();
+            if (Files.isSameFile(file.getKey(), Path.of(environment.sourceFilePath))) continue;
+            Path base = snapshotRoots.computeIfAbsent(file.getValue(), path -> productionRoot.resolve("root-" + snapshotRoots.size()));
+            Path copy = base.resolve(file.getValue().relativize(file.getKey()));
+            Files.createDirectories(copy.getParent());
+            Files.writeString(copy, com.casc.unittestagent.util.ProjectFileText.readJavaSource(file.getKey()), StandardCharsets.UTF_8);
+            productionSources.add(copy);
         }
-        if (environment.previewLanguage) options.add("--enable-preview");
-        appendAnnotationProcessorOptions(options, environment);
-        if (environment.jpms && !environment.modulePath.isEmpty()) {
-            Collections.addAll(options, "--add-modules", "ALL-MODULE-PATH");
+        var diagnostics = runModuleJavac(production, productionRoot, classes, List.copyOf(productionSources),
+                List.of(targetClass), false, true, Set.of(), null);
+        if (!diagnostics.isEmpty()) return diagnostics;
+        Path testClasses = Files.createDirectory(testRoot.getParent().resolve("test-classes"));
+        diagnostics = runModuleJavac(environment, testRoot, testClasses, List.of(testSource), List.of(testClass),
+                true, true, environment.testCompilationRoots, classes);
+        if (!diagnostics.isEmpty()) return diagnostics;
+        // Keep the tested production bytecode authoritative for runtime and JaCoCo.
+        try (var files = Files.walk(testClasses)) {
+            for (Path file : files.filter(Files::isRegularFile).toList()) {
+                Path destination = classes.resolve(testClasses.relativize(file));
+                if (Files.exists(destination)) return List.of(repairableError("TEST_SHADOWS_PRODUCTION_OUTPUT",
+                        "测试编译产物与生产产物重名：" + testClasses.relativize(file)));
+                Files.createDirectories(destination.getParent());
+                Files.move(file, destination);
+            }
         }
-        return options;
+        return List.of();
     }
 
-    private boolean targetClassExists(Path classes, String targetClassName) {
-        return classExists(classes, targetClassName);
+    /** A candidate's enter/type errors can prevent annotation processors from running at all. */
+    void isolateCascadingSourceErrors(ProjectTestEnvironment environment, Path sandboxRoot,
+                                      Path targetSource, Path testSource, String targetClassName,
+                                      List<File> jointSources, List<CompileDiagnostic> diagnostics) throws IOException {
+        boolean targetErrors = diagnostics.stream().anyMatch(d -> "TARGET_SOURCE".equals(d.getSourceOrigin()));
+        boolean testErrors = diagnostics.stream().anyMatch(d -> "TEST_SOURCE".equals(d.getSourceOrigin()));
+        boolean compoundErrors = diagnostics.stream().anyMatch(d -> "TARGET_SOURCE".equals(d.getSourceOrigin())
+                && ("MIXED_COMPILE_FAILURE".equals(d.getCode()) || mentionsFile(d.getMessage(), testSource)));
+        if (!targetErrors || !testErrors && !compoundErrors) return;
+
+        // Keep the candidate completely outside the baseline source path; no stale project class
+        // may substitute for the explicitly supplied current production source.
+        Path baseline = Files.createTempDirectory(sandboxRoot, "production-baseline-");
+        Path baselineSources = Files.createDirectories(baseline.resolve("source"));
+        Path baselineClasses = Files.createDirectories(baseline.resolve("classes"));
+        Path independentTarget = packageDirectory(baselineSources, environment.sourcePackage)
+                .resolve(targetSource.getFileName());
+        Files.createDirectories(independentTarget.getParent());
+        Files.copy(targetSource, independentTarget);
+        List<Path> production = new ArrayList<>(); production.add(independentTarget);
+        for (File source : jointSources) {
+            Path path = source.toPath();
+            if (!path.equals(targetSource) && !path.equals(testSource)) production.add(path);
+        }
+        CompileDiagnostic baselineError = firstDiagnostic(runModuleJavac(environment, baselineSources, baselineClasses,
+                production, List.of(targetClassName), false, false));
+        if (baselineError != null) {
+            LOG.info("UnitMind compile attribution: production baseline failed; preserving source diagnostics, code="
+                    + baselineError.getCode());
+            return;
+        }
+        int before = diagnostics.size();
+        if (testErrors) {
+            diagnostics.removeIf(d -> "TARGET_SOURCE".equals(d.getSourceOrigin()));
+        } else {
+            // javac returns a compound diagnostic. Keep it as a
+            // failure: an independent production pass is never candidate compilation proof.
+            for (CompileDiagnostic diagnostic : diagnostics) {
+                if (!"TARGET_SOURCE".equals(diagnostic.getSourceOrigin())
+                        || !"MIXED_COMPILE_FAILURE".equals(diagnostic.getCode())
+                        && !mentionsFile(diagnostic.getMessage(), testSource)) continue;
+                diagnostic.setSourceOrigin("TEST_SOURCE"); diagnostic.setSourcePath(testSource.getFileName().toString());
+                diagnostic.setRepairable(true);
+                diagnostic.setMessage("生产源码已独立编译通过；请修复候选测试，联合编译中的生产源码诊断属于级联信息：\n"
+                        + diagnostic.getMessage());
+            }
+        }
+        LOG.info("UnitMind compile attribution: production baseline passed; candidate remains failed; suppressed="
+                + (before - diagnostics.size()) + ", candidateDiagnostics=" + diagnostics.size());
     }
 
     private boolean classExists(Path classes, String className) {
@@ -198,9 +282,9 @@ public class TestSandboxCompiler {
                                                  Path classes,
                                                  Path targetSource,
                                                  String targetClassName) {
-        return runModuleJavac(environment, sourceRoot, classes,
-                explicitSources(environment, Collections.singletonList(targetSource)),
-                Collections.singletonList(targetClassName), false);
+        return firstDiagnostic(runModuleJavac(environment, sourceRoot, classes,
+                explicitSources(environment, Collections.singletonList(targetSource), sourceRoot),
+                Collections.singletonList(targetClassName), false, false));
     }
 
     CompileDiagnostic compileSandboxWithModuleJdk(ProjectTestEnvironment environment,
@@ -210,14 +294,14 @@ public class TestSandboxCompiler {
                                                   Path testSource,
                                                   String targetClassName,
                                                   String testClassName) {
-        List<Path> sources = explicitSources(environment, List.of(targetSource, testSource));
+        List<Path> sources = explicitSources(environment, List.of(targetSource, testSource), sourceRoot);
         List<String> expectedClasses = new ArrayList<>();
         expectedClasses.add(targetClassName);
         expectedClasses.add(testClassName);
-        return runModuleJavac(environment, sourceRoot, classes, sources, expectedClasses, true);
+        return firstDiagnostic(runModuleJavac(environment, sourceRoot, classes, sources, expectedClasses, true, false));
     }
 
-    private List<Path> explicitSources(ProjectTestEnvironment environment, List<Path> primarySources) {
+    private List<Path> explicitSources(ProjectTestEnvironment environment, List<Path> primarySources, Path sourceRoot) {
         List<String> texts = new ArrayList<>();
         List<String> packages = new ArrayList<>();
         for (Path source : primarySources) {
@@ -244,29 +328,77 @@ public class TestSandboxCompiler {
                 }
             }
             if (!primary) {
-                result.add(dependency.toPath());
+                try { result.add(copySourceToSandbox(dependency, sourceRoot).toPath()); }
+                catch (IOException ex) { result.add(dependency.toPath()); }
             }
         }
         return new ArrayList<>(result);
     }
 
-    private CompileDiagnostic runModuleJavac(ProjectTestEnvironment environment,
+    private File copySourceToSandbox(File source, Path root) throws IOException {
+        String text = com.casc.unittestagent.util.ProjectFileText.readJavaSource(source.toPath());
+        String pkg = JavaTestSourceInspector.inspect(text).getPackageName();
+        Path copy = packageDirectory(root, pkg).resolve(source.getName());
+        if (!Files.exists(copy)) {
+            Files.createDirectories(copy.getParent());
+            Files.writeString(copy, text, StandardCharsets.UTF_8);
+        }
+        return copy.toFile();
+    }
+
+    private void appendSourcePath(List<String> command, Path sandboxSource, Set<File> projectRoots) throws IOException {
+        var unsaved = com.casc.unittestagent.util.ProjectFileText.unsavedJavaSources(projectRoots);
+        var sourcePath = new LinkedHashSet<File>();
+        sourcePath.add(sandboxSource.toFile());
+        for (File root : projectRoots) {
+            var original = root.toPath().toAbsolutePath().normalize();
+            Path overlay = null;
+            for (var entry : unsaved.entrySet()) {
+                if (!entry.getKey().startsWith(original)) continue;
+                if (overlay == null) overlay = Files.createTempDirectory(sandboxSource.getParent(), "editor-source-");
+                Path copy = overlay.resolve(original.relativize(entry.getKey()));
+                Files.createDirectories(copy.getParent());
+                Files.writeString(copy, entry.getValue(), StandardCharsets.UTF_8);
+            }
+            if (overlay != null) sourcePath.add(overlay.toFile());
+            sourcePath.add(root);
+        }
+        if (!unsaved.isEmpty()) command.add("-Xprefer:source");
+        Collections.addAll(command, "-sourcepath", joinPaths(sourcePath));
+    }
+
+    private CompileDiagnostic firstDiagnostic(List<CompileDiagnostic> diagnostics) {
+        return diagnostics.isEmpty() ? null : diagnostics.get(0);
+    }
+
+    private List<CompileDiagnostic> runModuleJavac(ProjectTestEnvironment environment,
                                              Path sourceRoot,
                                              Path classes,
                                              List<Path> sources,
                                              List<String> expectedClasses,
-                                             boolean repairableFailure) {
+                                             boolean repairableFailure, boolean detailedDiagnostics) {
+        return runModuleJavac(environment, sourceRoot, classes, sources, expectedClasses, repairableFailure,
+                detailedDiagnostics, environment.sourcePath, null);
+    }
+
+    private List<CompileDiagnostic> runModuleJavac(ProjectTestEnvironment environment, Path sourceRoot, Path classes,
+            List<Path> sources, List<String> expectedClasses, boolean repairableFailure, boolean detailedDiagnostics,
+            Set<File> sourcePath, Path productionClasses) {
+        com.casc.unittestagent.util.OperationContext.capture(cancelled).checkCancelled();
         File java = new File(environment.javaExecutable);
         File javac = new File(java.getParentFile(), isWindows() ? "javac.exe" : "javac");
         if (!javac.isFile()) {
-            return environmentError("JDK_COMPILER_NOT_FOUND",
-                    "模块 JDK 中未找到 javac，无法生成本轮被测类字节码：" + javac.getAbsolutePath());
+            return List.of(environmentError("JDK_COMPILER_NOT_FOUND",
+                    "模块 JDK 中未找到 javac，无法生成本轮被测类字节码：" + javac.getAbsolutePath()));
         }
 
         List<String> command = new ArrayList<>();
         command.add(javac.getAbsolutePath());
-        Collections.addAll(command, "-encoding", "UTF-8", "-g", "-d", classes.toAbsolutePath().toString());
-        if (environment.languageFeature > 0) {
+        Collections.addAll(command, "-J-Dfile.encoding=UTF-8", "-J-Dsun.stdout.encoding=UTF-8", "-J-Dsun.stderr.encoding=UTF-8",
+                "-encoding", "UTF-8", "-g", "-d", classes.toAbsolutePath().toString());
+        if (!environment.getCompilerLevelOptions().isEmpty()) {
+            command.addAll(environment.getCompilerLevelOptions());
+        } else if (environment.languageFeature > 0) {
             String feature = Integer.toString(environment.languageFeature);
             Collections.addAll(command, "-source", feature, "-target", feature);
         }
@@ -275,74 +407,174 @@ public class TestSandboxCompiler {
 
         LinkedHashSet<File> compileClasspath = new LinkedHashSet<>();
         compileClasspath.add(classes.toFile());
+        if (productionClasses != null) compileClasspath.add(productionClasses.toFile());
         compileClasspath.addAll(environment.classpath);
         if (!compileClasspath.isEmpty()) {
             Collections.addAll(command, "-classpath", joinPaths(compileClasspath));
         }
         if (environment.jpms && !environment.modulePath.isEmpty()) {
-            Collections.addAll(command, "--module-path", joinPaths(environment.modulePath),
-                    "--add-modules", "ALL-MODULE-PATH");
+            Collections.addAll(command, "--module-path", joinPaths(environment.modulePath));
+            if (!environment.productionModuleName.isBlank())
+                Collections.addAll(command, "--add-reads", environment.productionModuleName + "=ALL-UNNAMED");
         }
-        LinkedHashSet<File> sourcePath = new LinkedHashSet<>();
-        sourcePath.add(sourceRoot.toFile());
-        sourcePath.addAll(environment.sourcePath);
-        Collections.addAll(command, "-sourcepath", joinPaths(sourcePath));
+        try {
+            appendSourcePath(command, sourceRoot, sourcePath);
+        } catch (IOException failure) {
+            return List.of(environmentError("TEMP_IO_FAILURE", "无法写入未保存源码的沙箱快照：" + safeMessage(failure)));
+        }
         for (Path source : sources) command.add(source.toAbsolutePath().toString());
 
         ByteArrayOutputStream output = new ByteArrayOutputStream();
+        Process process = null;
         try {
             // Windows 命令行约 32K 上限：大项目 classpath/processorpath 拼接超限时
             // 直接 start() 会以“文件名或扩展名太长”失败，超限时自动改写为 @argfile。
-            Process process = LongCommandLineLauncher.start(
+            process = LongCommandLineLauncher.start(
                     new ProcessBuilder(command)
                             .directory(sourceRoot.toFile())
                             .redirectErrorStream(true),
                     sourceRoot.getParent());
-            Thread drain = new Thread(() -> drain(process, output), "unitmind-target-javac-output");
+            process.getOutputStream().close();
+            Process worker = process;
+            Thread drain = new Thread(() -> drain(worker, output), "unitmind-target-javac-output");
             drain.setDaemon(true);
             drain.start();
-            boolean finished = process.waitFor(60, TimeUnit.SECONDS);
+            boolean finished = com.casc.unittestagent.util.OperationContext.capture(cancelled).waitFor(process, 60, TimeUnit.SECONDS);
             if (!finished) {
-                process.destroy();
-                if (!process.waitFor(500, TimeUnit.MILLISECONDS)) {
-                    process.destroyForcibly();
-                    process.waitFor(2, TimeUnit.SECONDS);
-                }
+                ProcessCleanup.terminate(process);
                 drain.join(1000);
-                return environmentError("SANDBOX_COMPILE_TIMEOUT", "补编译本轮源码超时（60 秒）。");
+                return List.of(environmentError("SANDBOX_COMPILE_TIMEOUT", "隔离编译本轮源码超时（60 秒）。"));
             }
             drain.join(1000);
             String compilerOutput = output.toString(StandardCharsets.UTF_8).strip();
             if (process.exitValue() != 0) {
-                String message = compilerOutput.isEmpty()
-                        ? "无法将本轮源码编译到隔离目录。" : sanitize(compilerOutput);
-                boolean targetFailure = !repairableFailure
-                        || (!sources.isEmpty() && mentionsFile(compilerOutput, sources.get(0)));
-                Path diagnosticSource = targetFailure || sources.size() < 2 ? sources.get(0) : sources.get(1);
-                return new CompileDiagnostic(
-                        "ERROR",
-                        targetFailure ? "TARGET_COMPILE_FAILED" : "SANDBOX_JAVAC_FAILED",
-                        message,
-                        -1,
-                        -1,
-                        "",
-                        !targetFailure,
-                        targetFailure ? "TARGET_SOURCE" : "TEST_SOURCE",
-                        diagnosticSource == null ? "" : diagnosticSource.getFileName().toString());
+                return detailedDiagnostics
+                        ? moduleJavacDiagnostics(compilerOutput, sourceRoot, sources, new ArrayList<>(sourcePath), repairableFailure)
+                        : List.of(moduleJavacFailure(compilerOutput, sourceRoot, sources, new ArrayList<>(sourcePath), repairableFailure));
             }
             for (String expectedClass : expectedClasses) {
                 if (!classExists(classes, expectedClass)) {
-                    return environmentError("SANDBOX_BYTECODE_MISSING",
-                            "模块 JDK 编译成功，但隔离目录中仍未找到 class：" + expectedClass);
+                    return List.of(environmentError("SANDBOX_BYTECODE_MISSING",
+                            "模块 JDK 编译成功，但隔离目录中仍未找到 class：" + expectedClass));
                 }
             }
-            return null;
+            return List.of();
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
-            return environmentError("TARGET_COMPILE_INTERRUPTED", "补编译当前被测源码时任务被中断。");
+            throw new com.intellij.openapi.progress.ProcessCanceledException();
         } catch (IOException ex) {
-            return environmentError("TARGET_COMPILE_IO_FAILURE", safeMessage(ex));
+            return List.of(environmentError("TARGET_COMPILE_IO_FAILURE", safeMessage(ex)));
+        } finally {
+            ProcessCleanup.terminate(process);
         }
+    }
+
+    /** Preserve each located javac error; global or untrusted errors still block source repair. */
+    List<CompileDiagnostic> moduleJavacDiagnostics(String output, Path sourceRoot, List<Path> sources,
+                                                  List<File> sourceRoots, boolean includesCandidate) {
+        CompileDiagnostic summary = moduleJavacFailure(output, sourceRoot, sources, sourceRoots, includesCandidate);
+        if ("UNKNOWN".equals(summary.getSourceOrigin())) return List.of(summary);
+        var headers = java.util.regex.Pattern.compile("(?m)^.+?\\.java:[0-9]+:(?:[0-9]+:)?\\s*(?:error|错误):").matcher(output);
+        List<Integer> offsets = new ArrayList<>();
+        while (headers.find()) offsets.add(headers.start());
+        List<CompileDiagnostic> diagnostics = new ArrayList<>();
+        for (int index = 0; index < offsets.size(); index++) {
+            String message = output.substring(offsets.get(index), index + 1 < offsets.size() ? offsets.get(index + 1) : output.length());
+            diagnostics.add(moduleJavacFailure(message, sourceRoot, sources, sourceRoots, includesCandidate));
+        }
+        return diagnostics.isEmpty() ? List.of(summary) : diagnostics;
+    }
+
+    CompileDiagnostic moduleJavacFailure(String output, Path sourceRoot, List<Path> sources,
+                                         List<File> sourceRoots, boolean includesCandidate) {
+        boolean testOnly = includesCandidate && sources.size() == 1;
+        Path targetSource = sources.isEmpty() || testOnly ? null : sources.get(0);
+        Path testSource = testOnly ? sources.get(0) : includesCandidate && sources.size() >= 2 ? sources.get(1) : null;
+        List<File> roots = new ArrayList<>(sourceRoots);
+        roots.add(sourceRoot.toFile());
+        List<SourceLocation> locations = javacLocations(output, sourceRoot, testSource, targetSource, sources, roots);
+        boolean production = locations.stream().anyMatch(l -> "TARGET_SOURCE".equals(l.origin()));
+        boolean candidate = locations.stream().anyMatch(l -> "TEST_SOURCE".equals(l.origin()));
+        boolean globalError = java.util.regex.Pattern.compile("(?m)^(?:error|错误):").matcher(output).find();
+        boolean unknown = locations.isEmpty() || locations.stream().anyMatch(l -> "UNKNOWN".equals(l.origin())) || globalError;
+        SourceLocation location = unknown ? globalError ? new SourceLocation(null, "UNKNOWN", -1, -1)
+                : locations.stream().filter(l -> "UNKNOWN".equals(l.origin())).findFirst()
+                        .orElse(new SourceLocation(null, "UNKNOWN", -1, -1))
+                : locations.stream().filter(l -> !production || "TARGET_SOURCE".equals(l.origin()))
+                        .findFirst().orElseThrow();
+        String code = unknown ? "SANDBOX_JAVAC_FAILED"
+                : production && candidate ? "MIXED_COMPILE_FAILURE"
+                : production ? "TARGET_COMPILE_FAILED" : diagnosticCode(output);
+        return new CompileDiagnostic("ERROR", code,
+                output.isBlank() ? "无法将本轮源码编译到隔离目录。" : sanitize(output),
+                location.line(), location.column(), sourceLine(sourceText(location), location.line()),
+                "TEST_SOURCE".equals(location.origin()) && isRepairable(output),
+                location.origin(), sourceName(location));
+    }
+
+    private record SourceLocation(Path path, String origin, int line, int column) {}
+
+    private List<SourceLocation> javacLocations(String text, Path relativeRoot, Path testSource, Path targetSource,
+                                               List<Path> knownSources, List<File> sourceRoots) {
+        List<SourceLocation> result = new ArrayList<>();
+        var matcher = java.util.regex.Pattern.compile("(?m)^(.+?\\.java):([0-9]+):(?:([0-9]+):)?\\s*(?:error|错误):")
+                .matcher(text);
+        while (matcher.find()) {
+            int line, column;
+            try {
+                line = Integer.parseInt(matcher.group(2));
+                column = matcher.group(3) == null ? -1 : Integer.parseInt(matcher.group(3));
+            } catch (NumberFormatException ignored) { continue; }
+            result.add(locateSource(matcher.group(1), relativeRoot, testSource, targetSource,
+                    knownSources, sourceRoots, line, column));
+        }
+        return result;
+    }
+
+    private SourceLocation locateSource(String url, Path relativeRoot, Path testSource, Path targetSource,
+                                         List<Path> knownSources, List<File> sourceRoots, int line, int column) {
+        Path path = null;
+        if (url != null && !url.isBlank()) {
+            try {
+                path = url.startsWith("file:") ? Path.of(java.net.URI.create(url)) : Path.of(url);
+                if (!path.isAbsolute()) path = relativeRoot == null ? null : relativeRoot.resolve(path);
+                if (path != null) path = path.toAbsolutePath().normalize();
+            } catch (IllegalArgumentException ignored) { path = null; }
+        }
+        String origin = sameSource(path, testSource) ? "TEST_SOURCE"
+                : sameSource(path, targetSource) || trustedProductionSource(path, knownSources, sourceRoots)
+                        ? "TARGET_SOURCE" : "UNKNOWN";
+        return new SourceLocation(path, origin, line, column);
+    }
+
+    private boolean trustedProductionSource(Path path, List<Path> knownSources, List<File> sourceRoots) {
+        if (path == null || !path.toString().endsWith(".java")) return false;
+        if (knownSources.stream().anyMatch(source -> sameSource(path, source))) return true;
+        // javac can load implicit dependencies from source roots. Resolve real paths before
+        // reading snippets, so an arbitrary diagnostic URL or an escaping symlink is not read.
+        try {
+            Path real = path.toRealPath();
+            for (File root : sourceRoots) {
+                if (Files.isDirectory(root.toPath()) && real.startsWith(root.toPath().toRealPath())) return true;
+            }
+        } catch (IOException ignored) { }
+        return false;
+    }
+
+    private boolean sameSource(Path first, Path second) {
+        return first != null && second != null
+                && first.toAbsolutePath().normalize().equals(second.toAbsolutePath().normalize());
+    }
+
+    private String sourceText(SourceLocation location) {
+        if (location.path() == null || "UNKNOWN".equals(location.origin())) return "";
+        try { return com.casc.unittestagent.util.ProjectFileText.read(location.path()); }
+        catch (IOException ignored) { return ""; }
+    }
+
+    private String sourceName(SourceLocation location) {
+        return location.path() == null || location.path().getFileName() == null
+                ? "" : location.path().getFileName().toString();
     }
 
     private static void drain(Process process, ByteArrayOutputStream output) {
@@ -402,22 +634,28 @@ public class TestSandboxCompiler {
             return 0;
         }
         return JAVAC_VERSION_CACHE.computeIfAbsent(javac.getAbsolutePath(),
-                TestSandboxCompiler::detectJavacMajorVersion);
+                path -> detectJavacMajorVersion(path, cancelled));
     }
 
     /** 探测 javac 主版本；失败返回 0 表示未知，调用方按不支持处理。 */
-    private static int detectJavacMajorVersion(String javacPath) {
+    static int detectJavacMajorVersion(String javacPath) {
+        return detectJavacMajorVersion(javacPath, null);
+    }
+
+    private static int detectJavacMajorVersion(String javacPath, java.util.function.BooleanSupplier cancelled) {
+        com.casc.unittestagent.util.OperationContext.capture(cancelled).checkCancelled();
+        Process process = null;
         try {
-            Process process = new ProcessBuilder(javacPath, "-version")
+            process = new ProcessBuilder(javacPath, "-version")
                     .redirectErrorStream(true)
                     .start();
+            process.getOutputStream().close();
             ByteArrayOutputStream output = new ByteArrayOutputStream();
-            Thread drain = new Thread(() -> drain(process, output), "unitmind-javac-version");
+            Process worker = process;
+            Thread drain = new Thread(() -> drain(worker, output), "unitmind-javac-version");
             drain.setDaemon(true);
             drain.start();
-            if (!process.waitFor(10, TimeUnit.SECONDS)) {
-                process.destroy();
-                process.waitFor(2, TimeUnit.SECONDS);
+            if (!com.casc.unittestagent.util.OperationContext.capture(cancelled).waitFor(process, 10, TimeUnit.SECONDS)) {
                 return 0;
             }
             drain.join(1000);
@@ -434,9 +672,12 @@ public class TestSandboxCompiler {
             return first;
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
-            return 0;
+            throw new com.intellij.openapi.progress.ProcessCanceledException();
         } catch (Exception ex) {
+            if (ex instanceof com.intellij.openapi.progress.ProcessCanceledException cancellation) throw cancellation;
             return 0;
+        } finally {
+            ProcessCleanup.terminate(process);
         }
     }
 
@@ -451,8 +692,12 @@ public class TestSandboxCompiler {
 
     private String diagnosticCode(String message) {
         String text = value(message).toLowerCase(Locale.ROOT);
+        if (text.contains("interface expected") || text.contains("此处需要接口")) return "CLASS_USED_AS_INTERFACE";
+        if (text.contains("unreported exception") || text.contains("未报告的异常")) return "UNREPORTED_EXCEPTION";
         if (text.contains("cannot find symbol") || text.contains("找不到符号")) return "CANNOT_FIND_SYMBOL";
-        if (text.contains("no suitable method") || text.contains("不适用于") || text.contains("应用到给定类型")) return "NO_SUITABLE_METHOD";
+        if (text.contains("no suitable method") || text.contains("no suitable constructor")
+                || text.contains("cannot be applied to given types")
+                || text.contains("不适用于") || text.contains("应用到给定类型")) return "NO_SUITABLE_METHOD";
         if (text.contains("incompatible types") || text.contains("不兼容的类型")) return "INCOMPATIBLE_TYPES";
         if (text.contains("private access") || text.contains("has private access")
                 || text.contains("是 private 访问控制")) return "INACCESSIBLE_MEMBER";
@@ -489,20 +734,6 @@ public class TestSandboxCompiler {
 
     private CompileDiagnostic repairableError(String code, String message) {
         return new CompileDiagnostic("ERROR", code, message, -1, -1, "", true);
-    }
-
-    private boolean sourceMatches(String url, Path source) {
-        if (url == null || url.isBlank() || source == null) return false;
-        Path expected = source.toAbsolutePath().normalize();
-        try {
-            if (url.startsWith("file:")) {
-                return Path.of(java.net.URI.create(url)).toAbsolutePath().normalize().equals(expected);
-            }
-        } catch (IllegalArgumentException ignored) {
-        }
-        String normalizedUrl = url.replace('\\', '/');
-        String normalizedPath = expected.toString().replace('\\', '/');
-        return normalizedUrl.equals(normalizedPath) || normalizedUrl.endsWith(normalizedPath);
     }
 
     private boolean mentionsFile(String text, Path source) {

@@ -3,6 +3,9 @@ package com.casc.unittestagent.generator;
 import com.casc.unittestagent.model.BranchModel;
 import com.casc.unittestagent.model.MethodModel;
 import com.casc.unittestagent.model.ParameterModel;
+import com.casc.unittestagent.model.ProjectSymbolSnapshot;
+import com.casc.unittestagent.model.TestStrategySelection;
+import com.casc.unittestagent.model.SourceExecutionPaths;
 import com.casc.unittestagent.model.TestScenario;
 
 import java.util.ArrayList;
@@ -14,6 +17,29 @@ import java.util.List;
  * 它与同包内的模型、生成器或 UI 组件协作，但自身只保留当前层级需要承担的职责。
  */
 public class TestScenarioPlanner {
+    private static final int MAX_SOURCE_BRANCH_SCENARIOS = 6;
+    public List<TestScenario> plan(MethodModel method, TestStrategySelection selection) {
+        return plan(method, selection, null);
+    }
+
+    public List<TestScenario> plan(MethodModel method, TestStrategySelection selection, ProjectSymbolSnapshot symbols) {
+        if (method == null) return List.of();
+        String problem = MockCallSupport.accessProblem(method);
+        if (!problem.isEmpty()) return inaccessible(problem);
+        var validation = SpringValidationPlan.find(method, symbols);
+        if (validation.isPresent()) return validation.get().scenarios(method, selection);
+        var interactions = InteractionPlan.find(method, symbols);
+        if (interactions.isPresent()) return interactions.get().scenarios(method, selection);
+        var cursor = CursorInputPlan.find(method, symbols);
+        if (cursor.isPresent()) return cursor.get().scenarios(method, selection);
+        var enumeration = EnumLookupPlan.scenarios(method, selection, symbols);
+        if (!enumeration.isEmpty()) return enumeration;
+        var products = CheckedProductPlan.scenarios(method, selection);
+        if (!products.isEmpty()) return products;
+        var digits = CharacterDigitPlan.scenarios(method, selection);
+        if (!digits.isEmpty()) return digits;
+        return checkExceptionEvidence(method, new StrategyScenarioPlanner().plan(method, selection, baseline(method, symbols)));
+    }
     /**
      * 规划测试场景或 Mock 策略。
      * 根据传入模型生成后续代码生成器可消费的结构化结果。
@@ -24,14 +50,95 @@ public class TestScenarioPlanner {
      * @return 规划得到的测试场景或 Mock 策略
      */
     public List<TestScenario> plan(MethodModel methodModel) {
+        if (methodModel != null) {
+            String problem = MockCallSupport.accessProblem(methodModel);
+            if (!problem.isEmpty()) return inaccessible(problem);
+            var interactions = InteractionPlan.find(methodModel, null);
+            if (interactions.isPresent()) return interactions.get().scenarios(methodModel, TestStrategySelection.defaults());
+            var cursor = CursorInputPlan.find(methodModel, null);
+            if (cursor.isPresent()) return cursor.get().scenarios(methodModel, TestStrategySelection.defaults());
+            var products = CheckedProductPlan.scenarios(methodModel);
+            if (!products.isEmpty()) return products;
+            var digits = CharacterDigitPlan.scenarios(methodModel);
+            if (!digits.isEmpty()) return digits;
+        }
+        return checkExceptionEvidence(methodModel, baseline(methodModel, null));
+    }
+
+    private List<TestScenario> inaccessible(String problem) {
+        var scenario = new TestScenario();
+        scenario.setType("MOCK_ACCESS_REASON");
+        scenario.setDisplayNameCn("私有依赖需要通过公开入口准备");
+        scenario.setDescription(problem);
+        scenario.setOracleEvidence("INACCESSIBLE_DEPENDENCY");
+        scenario.setOracleConfidence("LOW");
+        scenario.setRequiresModelPlanning(true);
+        return List.of(scenario);
+    }
+
+    private List<TestScenario> checkExceptionEvidence(MethodModel method, List<TestScenario> scenarios) {
+        if (method == null || method.getBranches().stream().noneMatch(b ->
+                "throw".equals(b.getAction()) && !b.isExceptionTypeResolved())) return scenarios;
+        for (var scenario : scenarios) {
+            if (!"EXCEPTION".equals(scenario.getType()) || scenario.isRequiresModelPlanning()
+                    || OptionalLookup.applies(scenario) || !JUnitMockitoTestGenerator.exceptionTypeFor(method, scenario).isEmpty()) continue;
+            scenario.setRequiresModelPlanning(true);
+            scenario.setOracleConfidence("LOW");
+            scenario.setOracleEvidence("UNRESOLVED_EXCEPTION");
+            scenario.setDisplayNameCn("异常类型待确认");
+            scenario.setDescription("未能从抛出语句确定异常类型，请核实实际异常，避免把空指针等其他错误判为通过。");
+        }
+        return scenarios;
+    }
+
+    private List<TestScenario> baseline(MethodModel methodModel, ProjectSymbolSnapshot symbols) {
         List<TestScenario> scenarios = new ArrayList<>();
         if (methodModel == null) {
             return scenarios;
         }
 
         String methodPart = identifierPart(methodModel.getMethodName(), "Method");
-        boolean directOptionalDelegation = isOptionalReturn(methodModel) && hasDirectOptionalDelegation(methodModel);
-        if (directOptionalDelegation) {
+        var lookup = OptionalLookup.find(methodModel, symbols).orElse(null);
+        if (lookup != null) {
+            var hit = scenario("查询有结果时返回同一对象", "shouldReturnFoundValueWhen" + methodPart + "Matches",
+                    "NORMAL", "对实际查询参数打桩，检查返回值与依赖提供的数据一致。");
+            hit.setOracleKind("RETURN_VALUE");
+            hit.setOracleEvidence(OptionalLookup.HIT);
+            hit.setOracleConfidence("HIGH");
+            hit.getExpectedAssertions().add("return the value supplied by the collaborator");
+            scenarios.add(hit);
+            var path = lookup.nullPath();
+            if (lookup.canAssertMiss()) {
+                boolean throwsOnMiss = !lookup.exceptionType().isBlank();
+                String outcome = throwsOnMiss ? "抛出 " + lookup.exceptionType() : "返回 " + lookup.fallback();
+                var miss = scenario("查询无结果时" + outcome, "shouldHandleMissingValueWhen" + methodPart + "Misses",
+                        throwsOnMiss ? "EXCEPTION" : "BOUNDARY", "让同一查询返回 Optional.empty()，核验被测方法" + outcome + "。");
+                miss.setOracleKind(throwsOnMiss ? "EXCEPTION" : "RETURN_VALUE");
+                miss.setOracleEvidence(OptionalLookup.MISS);
+                miss.setOracleConfidence("HIGH");
+                miss.getExpectedAssertions().add(outcome);
+                if (path != null) miss.setInputValues(java.util.Map.of(path.parameter(), path.nonNullValue()));
+                scenarios.add(miss);
+            }
+            if (path != null) {
+                hit.setInputValues(java.util.Map.of(path.parameter(), path.nonNullValue()));
+                var bypass = scenario("查询键为空时走本地分支", "shouldHandleNullKeyWhen" + methodPart + "Called",
+                        "BOUNDARY", "传入 null，检查直接返回的结果，不为未执行的查询打桩。");
+                bypass.setInputValues(java.util.Map.of(path.parameter(), "null"));
+                bypass.setOracleKind("RETURN_VALUE");
+                bypass.setOracleEvidence(OptionalLookup.BYPASS);
+                bypass.setOracleConfidence("HIGH");
+                bypass.getExpectedAssertions().add(path.createsObject() ? "return a non-null object" : "return null");
+                scenarios.add(bypass);
+            }
+            completeScenarioSet(scenarios, methodModel);
+            if (!lookup.canAssertMiss()) {
+                scenarios.stream().filter(s -> "EXCEPTION_REASON".equals(s.getType())).forEach(s ->
+                        s.setDescription("查询无结果时抛出私有成员异常，测试类无法引用该类型，已跳过此路径。"));
+            }
+            return scenarios;
+        }
+        if (DirectOptionalDelegation.find(methodModel).isPresent()) {
             TestScenario present = scenario("依赖返回数据时，应原样返回 Optional 数据",
                     "shouldReturnPresentValueWhen" + methodPart + "DependencyFindsValue", "NORMAL",
                     "源码直接返回依赖调用结果；依赖返回 Optional.of(value) 时，验证被测方法返回同一结果。");
@@ -70,6 +177,14 @@ public class TestScenarioPlanner {
             scenarios.add(exceptionScenario);
         }
 
+        for (var bound : methodModel.getExecutionPaths().parameterMinimums()) {
+            TestScenario boundary = scenario(bound.parameterName() + " 的最小合法输入",
+                    "shouldHandleMinimum" + identifierPart(bound.parameterName(), "Parameter") + "When" + methodPart + "Called",
+                    "BOUNDARY", "按已解析的调用 " + bound.evidence() + " 使用合法边界 " + bound.minimum() + "。");
+            boundary.setInputValues(java.util.Map.of(bound.parameterName(), Integer.toString(bound.minimum())));
+            boundary.setTargetConditions(List.of(bound.parameterName() + " >= " + bound.minimum()));
+            scenarios.add(boundary);
+        }
         if (!hasScenarioType(scenarios, "BOUNDARY")
                 && !methodModel.getBranches().isEmpty() && hasBoundaryValues(methodModel)) {
             scenarios.add(scenario("边界值输入时，应正常处理",
@@ -78,7 +193,37 @@ public class TestScenarioPlanner {
                     "边界输入应被被测方法正确处理。"));
         }
 
+        if (com.casc.unittestagent.coverage.BehaviorObservationAnalyzer.hasDeferredQuery(methodModel)) {
+            TestScenario query = scenario("实际执行并核验查询条件", "shouldEvaluate" + methodPart + "QueryPredicate", "NORMAL_QUERY_PREDICATE",
+                    "捕获实际传给仓储的 Specification，执行真实 toPredicate 并核验字段、操作符、筛选值及组合；不能只 stub 分页结果。分别安排非空筛选与默认筛选。");
+            query.setOracleKind("STATE_OR_INTERACTION"); query.setOracleEvidence("IMPLEMENTATION_DERIVED"); query.setOracleConfidence("LOW");
+            query.getExpectedAssertions().add("captured predicate is executed and actual filter fields and values are checked");
+            scenarios.add(query);
+        }
+        DelimitedTextPlan.find(methodModel, symbols).ifPresent(p -> scenarios.addAll(p.scenarios(methodPart)));
+        addExecutionPathScenarios(scenarios, methodModel, methodPart);
         return completeScenarioSet(scenarios, methodModel);
+    }
+
+    private void addExecutionPathScenarios(List<TestScenario> scenarios, MethodModel method, String methodPart) {
+        int index = 0;
+        int branchScenarios = 0;
+        for (SourceExecutionPaths.Path path : method.getExecutionPaths().paths()) {
+            boolean exception = path.kind() == SourceExecutionPaths.Kind.EXCEPTION;
+            if (!exception && branchScenarios++ >= MAX_SOURCE_BRANCH_SCENARIOS) continue;
+            String description = "以 " + method.getMethodId() + " 为测试入口，到达 " + path.location() + "。"
+                    + "满足此前校验以及路径条件，再" + path.effect() + "。"
+                    + (exception ? "核验实际对外异常和适用的状态影响。" : "核验该路径对应的可观察结果。");
+            TestScenario planned = scenario((exception ? "异常路径 " : "表达式分支 ") + path.location(),
+                    "shouldExercise" + methodPart + "SourcePath" + ++index,
+                    exception ? "EXCEPTION" : "NORMAL_BRANCH_PATH", description);
+            planned.setRequiresModelPlanning(true);
+            planned.setOracleEvidence("IMPLEMENTATION_DERIVED");
+            planned.setOracleConfidence("LOW");
+            planned.setTargetConditions(path.conditions());
+            planned.getCoveredBranches().add(path.location() + " " + path.effect());
+            scenarios.add(planned);
+        }
     }
 
     /**
@@ -96,7 +241,7 @@ public class TestScenarioPlanner {
                     exceptionMissingReason(methodModel)));
         }
         if (!hasScenarioType(scenarios, "BOUNDARY")) {
-            TestScenario boundary = boundaryScenario(methodModel);
+            TestScenario boundary = scenarios.stream().anyMatch(OptionalLookup::applies) ? null : boundaryScenario(methodModel);
             scenarios.add(boundary == null
                     ? scenario("未生成边界场景",
                     "boundaryScenarioNotGeneratedFor" + identifierPart(methodModel.getMethodName(), "Method"),
@@ -231,32 +376,6 @@ public class TestScenarioPlanner {
             scenario.setOracleConfidence("LOW");
         }
         return scenario;
-    }
-
-    /** 判断被测方法是否返回 Optional。 */
-    private boolean isOptionalReturn(MethodModel methodModel) {
-        return methodModel.getReturnType() != null && methodModel.getReturnType().startsWith("Optional<");
-    }
-
-    /**
-     * 只有源码直接 `return dependency.call(...)` 时，才把依赖的 present/empty 结果提升为被测方法契约。
-     * 仅凭返回类型为 Optional 无法证明方法会透传依赖结果，可能还存在 filter、map 或异常转换。
-     */
-    private boolean hasDirectOptionalDelegation(MethodModel methodModel) {
-        String body = compact(methodModel.getMethodBodyText());
-        for (com.casc.unittestagent.model.DependencyModel dependency : methodModel.getDependencies()) {
-            for (String call : dependency.getCallExpressions()) {
-                String invocation = dependency.getFieldName() + "." + call;
-                if (body.contains("return" + compact(invocation) + ";")) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
-    private String compact(String text) {
-        return text == null ? "" : text.replaceAll("\\s+", "");
     }
 
     /** 把源码名称转换为稳定、合法且可读的测试方法名片段。 */

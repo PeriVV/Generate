@@ -2,6 +2,7 @@ package com.casc.unittestagent.coverage;
 
 import com.casc.unittestagent.model.CompileDiagnostic;
 import com.casc.unittestagent.model.RuntimeDiagnostic;
+import com.casc.unittestagent.model.RuntimeFailurePhase;
 
 import java.util.List;
 import java.util.Locale;
@@ -10,7 +11,7 @@ import java.util.regex.Pattern;
 
 /** 将 Mockito 运行异常关联回候选测试源码，并给覆盖率修复模型提供可执行建议。 */
 public final class MockitoRuntimeDiagnosticEnricher {
-    private static final Pattern JAVA_LINE = Pattern.compile("\\.java:(\\d+)\\)");
+    private static final Pattern JAVA_LINE = Pattern.compile("\\.java:(\\d{1,9})\\)");
     private static final Pattern WANTED_COUNT = Pattern.compile(
             "(?im)^Wanted\\s+(\\d+)\\s+times?\\s*:");
     private static final Pattern ACTUAL_COUNT = Pattern.compile(
@@ -20,30 +21,29 @@ public final class MockitoRuntimeDiagnosticEnricher {
 
     public static void enrich(List<RuntimeDiagnostic> diagnostics, String testCode) {
         if (diagnostics == null || diagnostics.isEmpty()) return;
-        List<CompileDiagnostic> preflight = CoverageCandidatePreflight.inspect(testCode);
+        List<CompileDiagnostic> preflight = null;
         for (RuntimeDiagnostic diagnostic : diagnostics) {
             enrichLocationAndCategory(diagnostic, testCode);
             if (!isMissingMethodInvocation(diagnostic)) continue;
             diagnostic.setCategory("MOCKITO_MISSING_METHOD_INVOCATION");
-            int stackLine = diagnostic.getSourceLine() > 0
-                    ? diagnostic.getSourceLine() : sourceLine(diagnostic.getStackTrace(), testSimpleName(diagnostic));
-            CompileDiagnostic related = relatedPreflight(preflight, stackLine);
-            int line = related != null && related.getLine() > 0 ? (int) related.getLine() : stackLine;
-            diagnostic.setSourceLine(line);
-            diagnostic.setSourceSnippet(related == null ? sourceLine(testCode, line) : related.getSnippet());
+            if (preflight == null) preflight = CoverageCandidatePreflight.inspect(testCode);
+            CompileDiagnostic related = relatedPreflight(preflight, diagnostic.getSourceLine());
+            if (related != null) diagnostic.setSourceSnippet(related.getSnippet());
             diagnostic.setSuggestion(related == null
                     ? "定位并删除失败行的 when(...)。when 的参数必须是对 Mockito mock 的可覆盖方法调用；"
                     + "不要 stub @InjectMocks 被测对象、new 出来的 DTO/实体、静态方法、private/final/native/equals/hashCode。"
                     + "应改为构造输入状态，或 stub 被测方法真正调用的 @Mock 依赖；@Spy 优先使用 doReturn(...).when(spy)。"
                     : related.getMessage());
         }
+        MockitoMatcherOriginAnalyzer.enrich(diagnostics, testCode);
+        FixtureLifecycleAnalyzer.enrich(diagnostics, testCode);
+        SpringRuntimeFailureAnalyzer.enrich(diagnostics, testCode);
     }
 
     private static void enrichLocationAndCategory(RuntimeDiagnostic diagnostic, String testCode) {
         if (diagnostic == null) return;
         enrichFrames(diagnostic);
-        int line = sourceLine(diagnostic.getStackTrace(), testSimpleName(diagnostic));
-        if (line <= 0) line = sourceLine(diagnostic.getStackTrace(), "");
+        int line = testLine(diagnostic);
         diagnostic.setSourceLine(line);
         diagnostic.setSourceSnippet(sourceLine(testCode, line));
 
@@ -58,7 +58,24 @@ public final class MockitoRuntimeDiagnosticEnricher {
                 + "\n" + diagnostic.getMessage()).toLowerCase(Locale.ROOT);
         String actualType = diagnostic.getActualExceptionType() == null
                 ? "" : diagnostic.getActualExceptionType().toLowerCase(Locale.ROOT);
-        if ((evidence.contains("no interactions wanted")
+        if (mockMakerInitializationFailed(diagnostic)) {
+            boolean attachment = evidence.contains("agent attachment mechanism")
+                    || evidence.contains("could not self-attach") || evidence.contains("could not attach to current vm");
+            if (diagnostic.getTestFrame().isBlank() && diagnostic.getStackTrace().stream().anyMatch(frame ->
+                    frame != null && frame.strip().startsWith("at org.mockito.junit.jupiter.MockitoExtension.beforeEach("))) {
+                diagnostic.setFailurePhase(RuntimeFailurePhase.TEST_SETUP);
+            }
+            if (evidence.contains("unsupported class file major version") || evidence.contains("nosuchmethoderror")) {
+                diagnostic.setCategory("RUNTIME_LINKAGE_VERSION_CONFLICT");
+                diagnostic.setSuggestion("Mockito MockMaker 初始化时发生版本冲突。核对测试 JVM 使用的 JDK、Mockito 和 Byte Buddy 版本及重复依赖。保留测试断言。");
+            } else {
+                diagnostic.setCategory("RUNTIME_DEPENDENCY_UNAVAILABLE");
+                diagnostic.setSuggestion("Mockito MockMaker 初始化失败。"
+                        + (attachment ? "Byte Buddy 报告无法附加代理。核对测试 JVM 使用的 JDK 及代理加载方式。"
+                        : "检查测试 classpath 中 Mockito、Byte Buddy 和 MockMaker 扩展是否齐全且兼容。")
+                        + "先恢复运行环境，再运行完整测试。保留业务输入与断言。");
+            }
+        } else if ((evidence.contains("no interactions wanted")
                 || evidence.contains("nointeractionswanted"))
                 && MockitoNoInteractionsContradictionGuard.hasContradiction(
                 testCode, testMethodName(diagnostic))) {
@@ -82,27 +99,35 @@ public final class MockitoRuntimeDiagnosticEnricher {
             diagnostic.setSuggestion("Method.invoke 会把被测方法抛出的异常包装为 InvocationTargetException。"
                     + "保持原目标异常断言，在 assertThrows 的 lambda 或反射 helper 中捕获包装异常并抛出 getCause()；"
                     + "不要把期望类型改成 InvocationTargetException。");
+        } else if (headEvidence.contains("neverwantedbutinvoked") || headEvidence.contains("nointeractionswanted")) {
+            diagnostic.setCategory("MOCKITO_UNEXPECTED_INTERACTION");
+            diagnostic.setSuggestion("否定交互断言失败：Mockito 已记录调用。"
+                    + "根据真实调用栈核对被测方法和 helper，并检查该场景是否应禁止这项具体操作。"
+                    + "区分状态写入与为返回值执行的查询。保留业务断言，缺少独立契约依据时将冲突留待复核。");
         } else if (isInvocationCountMismatch(diagnostic, rawEvidence)) {
             diagnostic.setCategory("MOCKITO_INVOCATION_COUNT_MISMATCH");
             diagnostic.setSuggestion("Mockito verify 的调用次数与实际路径不一致。"
-                    + "对照生产源码、已有测试和场景契约仲裁：若生产路径明确证明实际次数正确，"
-                    + "精确修改失败 verify 的 times(n)/once/atLeast 约束；若期望次数有权威依据，"
-                    + "保留 verify 并标记疑似被测代码缺陷。不得删除 verify 或改为宽泛 anyTimes。");
+                    + "对照生产源码检查重复执行、重试分支和共享准备。只有独立契约支持时才能修改 times(n)，"
+                    + "不得删除 verify 或放宽次数约束。");
         } else if (evidence.contains("only void methods can donothing")) {
             diagnostic.setCategory("MOCKITO_VOID_STUB_MISUSE");
             diagnostic.setSuggestion("doNothing() 只能用于 void 方法。根据 projectSymbolSnapshot 中的真实返回类型，"
                     + "对非 void 方法改用 when(...).thenReturn(...) / doReturn(...).when(...)，"
                     + "或删除无必要的 stub 并真实调用。");
-        } else if (evidence.contains("argumentsaredifferent")
-                || evidence.contains("argument(s) are different")) {
+        } else if (mockitoFailure(diagnostic, "ArgumentsAreDifferent", "Argument(s) are different")) {
             diagnostic.setCategory("MOCKITO_ARGUMENT_MISMATCH");
-            diagnostic.setSuggestion("verify 期望参数与生产代码实际调用不一致。"
-                    + "使用 failureDetails 中的 Wanted/Actual 序列对照源码和已有测试；"
-                    + "如果交互不是对外契约，优先改为返回值或状态断言。");
-        } else if (evidence.contains("wantedbutnotinvoked") || evidence.contains("wanted but not invoked")) {
+            diagnostic.setSuggestion(MockitoInvocationEvidence.describe(diagnostic)
+                    + "对照 Wanted/Actual 与生产源码核对参数转换和测试输入。保留 verify 与返回值或状态断言，"
+                    + "缺少独立契约依据时不要改写期望参数。");
+        } else if (mockitoFailure(diagnostic, "WantedButNotInvoked", "Wanted but not invoked")) {
             diagnostic.setCategory("MOCKITO_WANTED_BUT_NOT_INVOKED");
-            diagnostic.setSuggestion("目标交互没有发生。根据生产代码分支条件修正 Arrange/stub，"
-                    + "不要删除 verify；确认输入确实能到达该调用。");
+            diagnostic.setSuggestion(MockitoInvocationEvidence.describe(diagnostic)
+                    + "核对输入和 stub 返回值是否能触发目标交互。保留 verify，不能仅凭缺少调用断定依赖未注入。");
+        } else if (mockitoFailure(diagnostic, "PotentialStubbingProblem", "Strict stubbing argument mismatch")) {
+            diagnostic.setCategory("MOCKITO_STRICT_STUBBING_MISMATCH");
+            diagnostic.setSuggestion(MockitoInvocationEvidence.describe(diagnostic)
+                    + "核对源码中的 when 或 doReturn 与实际入参。匹配器在 stub 报告中可能显示为 null 或默认值。"
+                    + "只调整有依据的参数或匹配器，保持严格模式与原断言，禁止用 any() 放宽全部参数。");
         } else if (evidence.contains("wrongtypeofreturnvalue")
                 || evidence.contains("cannot be returned by") && evidence.contains("should return")) {
             diagnostic.setCategory("MOCKITO_WRONG_RETURN_TYPE");
@@ -126,11 +151,6 @@ public final class MockitoRuntimeDiagnosticEnricher {
             diagnostic.setCategory("MOCKITO_UNNECESSARY_STUBBING");
             diagnostic.setSuggestion("严格 stub 检测到当前测试没有用到的 stub。删除失败测试内未走到的 when(...)，"
                     + "不要把整个类改成 lenient；如该 stub 服务于其他测试请移到对应测试内。");
-        } else if (evidence.contains("potentialstubbingproblem")
-                || evidence.contains("strict stubbing argument mismatch")) {
-            diagnostic.setCategory("MOCKITO_STRICT_STUBBING_MISMATCH");
-            diagnostic.setSuggestion("严格 stubbing 的参数与真实调用不一致。按生产代码实际实参修正 "
-                    + "when(...) 的参数或 matcher；不要用 any() 放宽所有参数来绕过。");
         } else if (evidence.contains("cannot mock this class")
                 || evidence.contains("cannot mock/spy")) {
             diagnostic.setCategory("MOCKITO_MOCKING_UNAVAILABLE");
@@ -238,6 +258,24 @@ public final class MockitoRuntimeDiagnosticEnricher {
         }
     }
 
+    private static boolean mockMakerInitializationFailed(RuntimeDiagnostic diagnostic) {
+        String message = diagnostic.getMessage().stripLeading();
+        return ("java.lang.IllegalStateException".equals(diagnostic.getExceptionType())
+                && message.startsWith("Could not initialize plugin: interface org.mockito.plugins.MockMaker"))
+                || ("org.mockito.exceptions.base.MockitoInitializationException".equals(diagnostic.getExceptionType())
+                && message.startsWith("Could not initialize inline Byte Buddy mock maker"));
+    }
+
+    private static boolean mockitoFailure(RuntimeDiagnostic diagnostic, String type, String prefix) {
+        String exception = diagnostic.getExceptionType();
+        if (exception.equals(type) || exception.startsWith("org.mockito.") && exception.endsWith("." + type)) return true;
+        for (String cause : diagnostic.getCauseChain()) {
+            if (cause != null && cause.startsWith("org.mockito.") && cause.endsWith("." + type)) return true;
+        }
+        return (exception.isBlank() || exception.equals("org.mockito.exceptions.base.MockitoException"))
+                && diagnostic.getMessage().stripLeading().startsWith(prefix);
+    }
+
     private static boolean isInvocationCountMismatch(RuntimeDiagnostic diagnostic, String evidence) {
         if (diagnostic == null) return false;
         String raw = evidence == null ? "" : evidence;
@@ -255,39 +293,30 @@ public final class MockitoRuntimeDiagnosticEnricher {
     }
 
     private static boolean isMissingMethodInvocation(RuntimeDiagnostic diagnostic) {
-        if (diagnostic == null) return false;
-        String evidence = (diagnostic.getExceptionType() + "\n" + diagnostic.getMessage()
-                + "\n" + diagnostic.getFailureDetails())
-                .toLowerCase(Locale.ROOT);
-        return evidence.contains("missingmethodinvocationexception")
-                || evidence.contains("when() requires an argument")
-                || evidence.contains("has to be 'a method call on a mock'");
+        return diagnostic != null && mockitoFailure(diagnostic, "MissingMethodInvocationException", "when() requires an argument");
     }
 
-    private static int sourceLine(List<String> stack, String preferredClass) {
-        if (stack == null) return -1;
-        if (preferredClass != null && !preferredClass.isBlank()) {
-            for (String entry : stack) {
-                String value = entry == null ? "" : entry;
-                if (!value.contains(preferredClass + ".")) continue;
-                Matcher matcher = JAVA_LINE.matcher(value);
-                if (matcher.find()) return Integer.parseInt(matcher.group(1));
-            }
+    private static int testLine(RuntimeDiagnostic diagnostic) {
+        if (!diagnostic.getTestId().isBlank() || !diagnostic.getTestFrame().isBlank()) {
+            Matcher line = JAVA_LINE.matcher(diagnostic.getTestFrame());
+            return line.find() ? Integer.parseInt(line.group(1)) : -1;
         }
-        for (String entry : stack) {
-            Matcher matcher = JAVA_LINE.matcher(entry == null ? "" : entry);
+        for (String entry : diagnostic.getStackTrace()) {
+            if (entry == null || !entry.strip().startsWith("at ") || isFrameworkFrame(entry)) continue;
+            Matcher matcher = JAVA_LINE.matcher(entry);
             if (matcher.find()) return Integer.parseInt(matcher.group(1));
         }
         return -1;
     }
 
-    private static String testSimpleName(RuntimeDiagnostic diagnostic) {
-        if (diagnostic == null || diagnostic.getTestId() == null) return "";
-        String id = diagnostic.getTestId();
-        int hash = id.indexOf('#');
-        if (hash >= 0) id = id.substring(0, hash);
-        int dot = id.lastIndexOf('.');
-        return dot < 0 ? id : id.substring(dot + 1);
+    private static boolean isTestFrame(String frame, String testClass) {
+        if (testClass.isBlank()) return false;
+        int method = frame.lastIndexOf('.', frame.indexOf('('));
+        if (method <= 3) return false;
+        String owner = frame.substring(3, method);
+        owner = owner.substring(owner.lastIndexOf('/') + 1); // Java module or classloader prefix
+        return owner.equals(testClass) || owner.replace('$', '.').equals(testClass)
+                || !testClass.contains(".") && owner.endsWith("." + testClass);
     }
 
     private static String testMethodName(RuntimeDiagnostic diagnostic) {
@@ -303,14 +332,13 @@ public final class MockitoRuntimeDiagnosticEnricher {
     }
 
     private static CompileDiagnostic relatedPreflight(List<CompileDiagnostic> diagnostics, int preferredLine) {
-        CompileDiagnostic fallback = null;
+        if (preferredLine <= 0) return null;
         for (CompileDiagnostic diagnostic : diagnostics) {
             if (!diagnostic.getCode().startsWith("MOCKITO_WHEN_")
                     && !"MOCKITO_UNSTUBBABLE_OBJECT_METHOD".equals(diagnostic.getCode())) continue;
             if (diagnostic.getLine() == preferredLine) return diagnostic;
-            if (fallback == null) fallback = diagnostic;
         }
-        return fallback;
+        return null;
     }
 
     private static String sourceLine(String code, int line) {
@@ -322,29 +350,31 @@ public final class MockitoRuntimeDiagnosticEnricher {
     private static void enrichFrames(RuntimeDiagnostic diagnostic) {
         List<String> stack = diagnostic.getStackTrace();
         if (stack == null || stack.isEmpty()) return;
-        String testClass = testSimpleName(diagnostic);
+        String testClass = diagnostic.getTestId().split("#", 2)[0];
         String testFrame = "";
         String productionFrame = "";
         String rootCauseFrame = "";
         for (String entry : stack) {
-            String frame = entry == null ? "" : entry;
-            if (testFrame.isBlank() && !testClass.isBlank() && frame.contains(testClass + ".")) {
-                testFrame = frame;
-            }
-            if (!isFrameworkFrame(frame) && (testClass.isBlank() || !frame.contains(testClass + "."))) {
+            String frame = entry == null ? "" : entry.strip();
+            // Mockito includes "-> at" registration locations in exception messages.
+            // They may belong to an earlier test and are not frames of this failure.
+            if (!frame.startsWith("at ")) continue;
+            if (isTestFrame(frame, testClass)) {
+                if (testFrame.isBlank()) testFrame = frame;
+            } else if (!isFrameworkFrame(frame)) {
                 if (productionFrame.isBlank()) productionFrame = frame;
                 rootCauseFrame = frame;
             }
         }
         diagnostic.setTestFrame(testFrame);
         diagnostic.setProductionFrame(productionFrame);
-        diagnostic.setRootCauseFrame(rootCauseFrame);
+        if (diagnostic.getRootCauseFrame().isBlank()) diagnostic.setRootCauseFrame(rootCauseFrame);
     }
 
     private static boolean isFrameworkFrame(String frame) {
         String value = frame == null ? "" : frame.toLowerCase(Locale.ROOT);
         return value.isBlank() || value.startsWith("caused by:") || value.contains(" org.junit.")
-                || value.contains(" org.mockito.") || value.contains(" org.opentest4j.")
+                || value.contains(" org.mockito.") || value.contains(" net.bytebuddy.") || value.contains(" org.opentest4j.")
                 || value.contains(" java.base/") || value.contains(" java.")
                 || value.contains(" jdk.") || value.contains(" sun.");
     }

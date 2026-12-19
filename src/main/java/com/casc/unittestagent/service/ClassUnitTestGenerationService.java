@@ -17,14 +17,13 @@ import com.casc.unittestagent.coverage.CoverageProgressListener;
 import com.casc.unittestagent.parser.JavaSourceAnalyzer;
 import com.casc.unittestagent.util.PsiUtils;
 import com.casc.unittestagent.util.StringUtils;
-import com.intellij.openapi.application.ApplicationManager;
+import com.intellij.openapi.application.ReadAction;
 import com.intellij.openapi.editor.Editor;
 import com.intellij.openapi.diagnostic.Logger;
 import com.intellij.openapi.progress.ProcessCanceledException;
 import com.intellij.openapi.progress.ProgressIndicator;
-import com.intellij.openapi.project.DumbService;
+import com.intellij.openapi.progress.ProgressManager;
 import com.intellij.openapi.project.Project;
-import com.intellij.openapi.util.Computable;
 import com.intellij.psi.PsiClass;
 import com.intellij.psi.PsiElement;
 import com.intellij.psi.PsiFile;
@@ -65,18 +64,24 @@ public class ClassUnitTestGenerationService {
         ClassGenerationResult result = new ClassGenerationResult();
         try {
             LOG.info("UnitMind: start static class analysis");
-            Computable<ClassModel> analysis = () -> {
-                if (!(psiFile instanceof PsiJavaFile)) {
+            var source = ReadAction.compute(() -> {
+                if (!(psiFile instanceof PsiJavaFile) || !psiFile.isValid()) {
                     throw new IllegalStateException("请先打开一个 Java 文件。");
                 }
-                String source = PsiUtils.getSourceText(psiFile);
-                String className = currentTopLevelClassName(psiFile, editor);
-                int line = caretLine(editor);
-                return analyzer.analyzeClass(source, className, line);
-            };
-            ClassModel classModel = project == null
-                    ? ApplicationManager.getApplication().runReadAction(analysis)
-                    : DumbService.getInstance(project).runReadActionInSmartMode(analysis);
+                return new ClassSource(PsiUtils.getSourceText(psiFile), currentTopLevelClassName(psiFile, editor), caretLine(editor));
+            });
+            ProgressManager.checkCanceled();
+            ClassModel classModel = analyzer.analyzeClass(source.text(), source.className(), source.caretLine());
+            ProgressManager.checkCanceled();
+            com.casc.unittestagent.util.ProjectReadActions.inSmartMode(project,
+                    com.casc.unittestagent.util.OperationContext.capture(null), () -> {
+                if (psiFile instanceof com.intellij.psi.PsiJavaFile javaFile
+                        && source.text().equals(PsiUtils.getSourceText(javaFile))) {
+                    var builder = new com.casc.unittestagent.parser.ProjectSymbolSnapshotBuilder();
+                    classModel.getMethods().forEach(method -> builder.enrichExecutionPaths(javaFile, method));
+                }
+                return null;
+            });
             List<String> signatures = classModel.getMethods().stream().map(MethodModel::getSignature).toList();
             String fixture = sharedFixtureSummary(classModel);
             List<MethodGenerationItem> items = new ArrayList<>();
@@ -125,6 +130,7 @@ public class ClassUnitTestGenerationService {
         if (result == null) return new ClassGenerationResult();
         for (MethodGenerationItem item : result.getMethodItems()) {
             if (item.getStatus() == MethodGenerationStatus.CANCELLED) continue;
+            item.getResult().setTestStrategies(result.getTestStrategies());
             methodService.planScenarios(item.getResult());
             item.setStatus(MethodGenerationStatus.PLANNED);
         }
@@ -421,6 +427,8 @@ public class ClassUnitTestGenerationService {
             item.getResult().setRuleBasedFallback(true);
             item.setStatus(MethodGenerationStatus.RULE_FALLBACK);
             item.setMessage(reason);
+        } catch (ProcessCanceledException ex) {
+            throw ex;
         } catch (Exception ex) {
             item.setStatus(MethodGenerationStatus.FAILED);
             item.setMessage(reason + "；规则草稿也生成失败：" + safeMessage(ex));
@@ -496,6 +504,8 @@ public class ClassUnitTestGenerationService {
         int offset = Math.max(0, Math.min(editor.getCaretModel().getOffset(), editor.getDocument().getTextLength()));
         return editor.getDocument().getLineNumber(offset) + 1;
     }
+
+    private record ClassSource(String text, String className, int caretLine) { }
 
     private void addWarnings(GenerationResult result, List<String> warnings) {
         if (warnings == null) return;

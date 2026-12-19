@@ -7,6 +7,7 @@ import com.casc.unittestagent.coverage.TestSandboxCompiler;
 import com.casc.unittestagent.model.GeneratedTestFile;
 import com.casc.unittestagent.model.ValidationResult;
 import com.casc.unittestagent.model.ValidationStatus;
+import com.casc.unittestagent.util.ProjectTestSourceLayout;
 import com.intellij.compiler.CompilerConfiguration;
 import com.intellij.compiler.CompilerConfigurationImpl;
 import com.intellij.openapi.module.JavaModuleType;
@@ -32,6 +33,146 @@ public class ProjectCompileVerifierMultiModuleTest extends JavaCodeInsightFixtur
         super.tuneFixture(moduleBuilder);
         moduleBuilder.setLanguageLevel(LanguageLevel.JDK_17);
         moduleBuilder.addJdk(System.getProperty("java.home"));
+    }
+
+    public void testHigherModuleJdkEnforcesTheImportedRelease() throws Exception {
+        addFrameworkStubs();
+        CompilerConfiguration configuration = CompilerConfiguration.getInstance(getProject());
+        configuration.setUseReleaseOption(true);
+        configuration.setBytecodeTargetLevel(getModule(), "11");
+        PsiFile source = myFixture.configureByText("Subject.java",
+                "package sample; public class Subject { public String value() { return \"x\"; } }");
+        var environment = new ProjectTestEnvironmentResolver().resolve(getProject(), source);
+        assertEquals(java.util.List.of("--release", "11"), environment.getCompilerLevelOptions());
+        String candidate = "package sample; class SubjectTest { String value() { return new Subject().value().stripIndent(); } }";
+        try (var failed = new TestSandboxCompiler().compile(environment, generatedFile(), candidate, "sample.Subject")) {
+            assertFalse(failed.isSuccessful());
+            assertTrue(failed.getDiagnostics().stream().anyMatch(d -> d.getMessage().contains("stripIndent")));
+        }
+        try (var passed = new TestSandboxCompiler().compile(environment, generatedFile(),
+                candidate.replace(".stripIndent()", ""), "sample.Subject")) {
+            assertTrue(passed.getDiagnostics().toString(), passed.isSuccessful());
+            try (var bytes = new java.io.DataInputStream(Files.newInputStream(passed.getClasses().resolve("sample/SubjectTest.class")))) {
+                bytes.readInt();
+                bytes.readUnsignedShort();
+                assertEquals(55, bytes.readUnsignedShort());
+            }
+        }
+        configuration.setAdditionalOptions(getModule(), java.util.List.of("--release=8"));
+        assertEquals(java.util.List.of("--release=8"),
+                new ProjectTestEnvironmentResolver().resolve(getProject(), source).getCompilerLevelOptions());
+    }
+
+    public void testTargetModuleCannotUseItsDownstreamConsumersTestFixture() throws Exception {
+        addFrameworkStubs();
+        Path downstreamPath = Files.createTempDirectory("unitmind-consumer-module-").toRealPath();
+        try {
+            Path tests = Files.createDirectories(downstreamPath.resolve("src/test/java"));
+            Path fixture = Files.createDirectories(tests.resolve("consumer")).resolve("TestHelper.java");
+            Files.writeString(fixture, "package consumer; public class TestHelper {}");
+            var vfs = LocalFileSystem.getInstance();
+            Module downstream = PsiTestUtil.addModule(getProject(), JavaModuleType.getModuleType(), "consumer",
+                    java.util.Objects.requireNonNull(vfs.refreshAndFindFileByNioFile(downstreamPath)));
+            PsiTestUtil.addSourceContentToRoots(downstream, java.util.Objects.requireNonNull(vfs.refreshAndFindFileByNioFile(tests)), true);
+            ModuleRootModificationUtil.addDependency(downstream, getModule());
+            PsiFile source = myFixture.configureByText("Subject.java", "package sample; public class Subject {}");
+            var environment = new ProjectTestEnvironmentResolver().resolve(getProject(), source);
+            assertFalse(environment.getSourcePath().contains(tests.toFile()));
+            String code = "package sample; import consumer.TestHelper; class SubjectTest { TestHelper helper; }";
+            try (var artifact = new TestSandboxCompiler().compile(environment, generatedFile(), code, "sample.Subject")) {
+                assertFalse(artifact.isSuccessful());
+                assertTrue(artifact.getDiagnostics().stream().anyMatch(d -> d.getMessage().contains("consumer")));
+            }
+        } finally {
+            com.intellij.openapi.util.io.FileUtil.delete(downstreamPath.toFile());
+        }
+    }
+
+    public void testGradleSplitModuleRequiresOwnershipOrDependency() throws Exception {
+        Path directory = Files.createTempDirectory("unitmind-split-modules-").toRealPath();
+        try {
+            Module main = addModule(directory, "billing.main");
+            Module tests = addModule(directory, "billing.test");
+            assertSame(main, ProjectTestSourceLayout.testModule(main));
+            Module shared = addModule(directory, "sharedFixtures");
+            ModuleRootModificationUtil.addDependency(tests, shared);
+            ModuleRootModificationUtil.addDependency(shared, main);
+            assertSame(tests, ProjectTestSourceLayout.testModule(main));
+            var properties = com.intellij.openapi.roots.TestModuleProperties.getInstance(tests);
+            com.intellij.openapi.application.WriteAction.run(() -> properties.setProductionModuleName(shared.getName()));
+            assertSame(main, ProjectTestSourceLayout.testModule(main));
+            com.intellij.openapi.application.WriteAction.run(() -> properties.setProductionModuleName(main.getName()));
+            assertSame(tests, ProjectTestSourceLayout.testModule(main));
+        } finally {
+            com.intellij.openapi.util.io.FileUtil.delete(directory.toFile());
+        }
+    }
+
+    private Module addModule(Path directory, String name) throws Exception {
+        Path root = Files.createDirectory(directory.resolve(name));
+        VirtualFile file = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(root);
+        assertNotNull(file);
+        return PsiTestUtil.addModule(getProject(), JavaModuleType.getModuleType(), name, file);
+    }
+
+    public void testGradleSourceSetsCompileAtTheirOwnReleases() throws Exception {
+        Path directory = Files.createTempDirectory("unitmind-split-release-").toRealPath();
+        try {
+            Module main = addModule(directory, "pricing.main");
+            Module tests = addModule(directory, "pricing.test");
+            var vfs = LocalFileSystem.getInstance();
+            Path mainPath = Files.createDirectories(directory.resolve("pricing.main/java/sample"));
+            String production = "package sample; public class Subject { public String value() { return \"x\"; } }";
+            Path sourcePath = Files.writeString(mainPath.resolve("Subject.java"), production);
+            Files.writeString(mainPath.resolve("Extra.java"), "package sample; public class Extra { public String text() { return \"x\"; } }");
+            PsiTestUtil.addSourceRoot(main, vfs.refreshAndFindFileByNioFile(mainPath.getParent()), false);
+            PsiTestUtil.addSourceRoot(tests, vfs.refreshAndFindFileByNioFile(Files.createDirectories(directory.resolve("pricing.test/java"))), true);
+            ModuleRootModificationUtil.addDependency(tests, main);
+            var sdk = com.intellij.openapi.roots.ModuleRootManager.getInstance(getModule()).getSdk();
+            ModuleRootModificationUtil.updateModel(main, model -> {
+                model.setSdk(sdk);
+                model.getModuleExtension(com.intellij.openapi.roots.LanguageLevelModuleExtension.class).setLanguageLevel(LanguageLevel.JDK_11);
+            });
+            ModuleRootModificationUtil.updateModel(tests, model -> {
+                model.setSdk(sdk);
+                model.getModuleExtension(com.intellij.openapi.roots.LanguageLevelModuleExtension.class).setLanguageLevel(LanguageLevel.JDK_17);
+            });
+            CompilerConfiguration.getInstance(getProject()).setUseReleaseOption(true);
+            var psi = com.intellij.psi.PsiManager.getInstance(getProject()).findFile(vfs.refreshAndFindFileByNioFile(sourcePath));
+            var resolver = new ProjectTestEnvironmentResolver();
+            var environment = resolver.resolve(getProject(), psi);
+            String code = "package sample; class SubjectTest { String read() { return (new Subject().value() + new Extra().text()).stripIndent(); } }";
+            try (var artifact = new TestSandboxCompiler().compile(environment, generatedFile(), code, "sample.Subject")) {
+                assertTrue(artifact.getDiagnostics().toString(), artifact.isSuccessful());
+                assertEquals(55, classVersion(artifact, "Subject"));
+                assertEquals(55, classVersion(artifact, "Extra"));
+                assertEquals(61, classVersion(artifact, "SubjectTest"));
+            }
+            try (var conflict = new TestSandboxCompiler().compile(environment, generatedFile(), code + " class Extra { String text() {return \"\";} }", "sample.Subject")) {
+                assertTrue(conflict.getDiagnostics().toString(), conflict.getDiagnostics().stream()
+                        .anyMatch(diagnostic -> diagnostic.getCode().equals("TEST_SHADOWS_PRODUCTION_OUTPUT")));
+            }
+            var documents = com.intellij.psi.PsiDocumentManager.getInstance(getProject());
+            var editor = documents.getDocument(psi);
+            com.intellij.openapi.command.WriteCommandAction.runWriteCommandAction(getProject(),
+                    () -> editor.setText(production.replace("\"x\"", "\"x\".stripIndent()")));
+            documents.commitDocument(editor);
+            assertTrue(psi.getText().contains("stripIndent"));
+            try (var failed = new TestSandboxCompiler().compile(resolver.resolve(getProject(), psi), generatedFile(), code, "sample.Subject")) {
+                assertTrue(failed.getDiagnostics().toString(), failed.getDiagnostics().stream().anyMatch(diagnostic ->
+                        diagnostic.getMessage().contains("stripIndent") && "TARGET_SOURCE".equals(diagnostic.getSourceOrigin())));
+            }
+        } finally {
+            com.intellij.openapi.util.io.FileUtil.delete(directory.toFile());
+        }
+    }
+
+    private int classVersion(CompiledTestArtifact artifact, String type) throws Exception {
+        try (var bytes = new java.io.DataInputStream(Files.newInputStream(artifact.getClasses().resolve("sample/" + type + ".class")))) {
+            bytes.readInt();
+            bytes.readUnsignedShort();
+            return bytes.readUnsignedShort();
+        }
     }
 
     public void testCompilesAgainstUnbuiltTransitiveModuleSources() throws Exception {

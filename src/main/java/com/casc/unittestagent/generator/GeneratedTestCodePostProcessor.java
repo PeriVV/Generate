@@ -5,9 +5,19 @@ import com.casc.unittestagent.model.CallContextModel;
 import com.casc.unittestagent.model.DependencyModel;
 import com.casc.unittestagent.model.MethodModel;
 import com.casc.unittestagent.model.ParameterModel;
+import com.casc.unittestagent.util.JavaSourceParsing;
 import com.github.javaparser.StaticJavaParser;
 import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.ast.body.ClassOrInterfaceDeclaration;
+import com.github.javaparser.ast.body.FieldDeclaration;
+import com.github.javaparser.ast.body.MethodDeclaration;
+import com.github.javaparser.ast.body.Parameter;
+import com.github.javaparser.ast.body.TypeDeclaration;
+import com.github.javaparser.ast.body.VariableDeclarator;
+import com.github.javaparser.ast.expr.AnnotationExpr;
+import com.github.javaparser.ast.expr.AssignExpr;
+import com.github.javaparser.ast.expr.Expression;
+import com.github.javaparser.ast.expr.MethodCallExpr;
 
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -39,18 +49,38 @@ public class GeneratedTestCodePostProcessor {
      * @return 后处理后的源码和风险提示
      */
     public ProcessedCode process(String code, MethodModel methodModel) {
+        return process(code,methodModel,true);
+    }
+    private ProcessedCode process(String code, MethodModel methodModel,boolean fresh) {
         String processed = code == null ? "" : code;
         List<String> warnings = new ArrayList<>();
+        if(fresh)processed=GeneratedMockitoStrictness.fresh(processed,warnings);
+        var criteria=JpaCriteriaGenericNormalizer.normalize(processed);processed=criteria.code();
+        if(criteria.edits()>0)warnings.add("已为 "+criteria.edits()+" 处 JPA Root.get(String) stub 补充显式泛型；保留原调用、字段、返回对象和断言，未添加 as 转换。");
 
         processed = normalizeTestClassName(processed, methodModel, warnings);
         processed = removeEmptyTearDown(processed, warnings);
         processed = normalizeDeepStubAnnotation(processed, warnings);
         processed = ensureAnswersImport(processed);
+        var normalization = TestCodeNormalizationPipeline.repairFrameworkErrors(processed);
+        processed = normalization.code();
+        if (normalization.edits().stream().anyMatch(e -> e.kind() == TestCodeNormalizationPipeline.Kind.IMPORT))
+            warnings.add("已补齐 Mockito 注解导入。仍需编译及运行验证。");
+        long matcherEdits = normalization.edits().stream().filter(e -> e.kind() == TestCodeNormalizationPipeline.Kind.FRAMEWORK_SYNTAX).count();
+        if (matcherEdits > 0) warnings.add("已规范化 " + matcherEdits + " 处 Mockito 参数匹配器；保留原参数值、调用次数和验证方法，仍需真实运行验证。");
         validateThenReturnTypes(processed, methodModel, warnings);
         processed = removeUnusedImports(processed);
         warnings.addAll(riskWarnings(processed, methodModel));
 
-        return new ProcessedCode(processed, warnings);
+        return new ProcessedCode(processed, warnings, normalization.edits());
+    }
+
+    public ProcessedCode processRepair(String code, MethodModel methodModel, String baseline) {
+        var imports = SourceImportPreflight.preserveImportOnlyPatch(baseline, code);
+        GeneratedMockitoStrictness.validateRepair(baseline,imports.code());
+        ProcessedCode processed = process(imports.code(), methodModel,false);
+        if (imports.changed()) processed.getWarnings().add("导入补丁遗漏了仍在使用的原有 import，已保留其绑定并重新编译验证。");
+        return processed;
     }
 
     /**
@@ -324,9 +354,10 @@ public class GeneratedTestCodePostProcessor {
 
     private List<String> unstubbedChainWarnings(String code, MethodModel methodModel) {
         List<String> warnings = new ArrayList<>();
-        if (methodModel.getCallContexts() == null) {
+        if (methodModel.getCallContexts() == null || methodModel.getCallContexts().isEmpty()) {
             return warnings;
         }
+        Set<String> mockedParameters = mockitoMockNames(code);
         for (CallContextModel callContext : methodModel.getCallContexts()) {
             if (!"PARAMETER_CHAIN_CALL".equals(callContext.getKind()) && !"PARAMETER_OBJECT_CALL".equals(callContext.getKind())) {
                 continue;
@@ -336,12 +367,81 @@ public class GeneratedTestCodePostProcessor {
                 continue;
             }
             String owner = ownerName(callContext.getOwner());
-            if (!code.contains(owner) || code.contains("when(" + expression) || code.contains("when(" + owner + ".")) {
+            // Spring Errors is an output argument. A void rejection cannot be stubbed with a return value.
+            if ("void".equals(callContext.getReturnType()) || methodModel.getValidationRules() != null
+                    && methodModel.getParameters().get(1).getName().equals(owner)
+                    && expression.startsWith(owner + ".rejectValue(")) continue;
+            if (!mockedParameters.contains(owner) || code.contains("when(" + expression) || code.contains("when(" + owner + ".")) {
                 continue;
             }
             warnings.add("检测到参数对象调用可能未 stub：" + expression + "。如果使用 Mockito mock 参数对象，请补齐 getter/accessor/链式方法返回值；无法确定字段时应保留 TODO。");
         }
         return warnings;
+    }
+
+    /** Only suggest mock stubbing when the receiver has actual Mockito mock evidence. */
+    private Set<String> mockitoMockNames(String code) {
+        Set<String> names = new LinkedHashSet<>();
+        try {
+            CompilationUnit unit = JavaSourceParsing.parse(code);
+            for (VariableDeclarator variable : unit.findAll(VariableDeclarator.class)) {
+                if (variable.getInitializer().filter(value -> isMockitoMockCall(value, unit)).isPresent())
+                    names.add(variable.getNameAsString());
+            }
+            for (AssignExpr assignment : unit.findAll(AssignExpr.class)) {
+                if (!isMockitoMockCall(assignment.getValue(), unit)) continue;
+                Expression target = assignment.getTarget();
+                if (target.isNameExpr()) names.add(target.asNameExpr().getNameAsString());
+                else if (target.isFieldAccessExpr() && target.asFieldAccessExpr().getScope().isThisExpr())
+                    names.add(target.asFieldAccessExpr().getNameAsString());
+            }
+            for (FieldDeclaration field : unit.findAll(FieldDeclaration.class)) {
+                if (field.getAnnotations().stream().anyMatch(annotation -> isMockitoMockAnnotation(annotation, unit)))
+                    field.getVariables().forEach(variable -> names.add(variable.getNameAsString()));
+            }
+            for (Parameter parameter : unit.findAll(Parameter.class)) {
+                if (parameter.getAnnotations().stream().anyMatch(annotation -> isMockitoMockAnnotation(annotation, unit)))
+                    names.add(parameter.getNameAsString());
+            }
+        } catch (RuntimeException ignored) {
+            // Syntax and unresolved bindings belong to compilation; they are not evidence of a mock.
+        }
+        return names;
+    }
+
+    private boolean isMockitoMockCall(Expression value, CompilationUnit unit) {
+        while (value.isEnclosedExpr()) value = value.asEnclosedExpr().getInner();
+        if (!value.isMethodCallExpr()) return false;
+        MethodCallExpr call = value.asMethodCallExpr();
+        if (!"mock".equals(call.getNameAsString())) return false;
+        String scope = call.getScope().map(Object::toString).orElse("");
+        if ("org.mockito.Mockito".equals(scope)) return true;
+        if ("Mockito".equals(scope)) return hasMockitoTypeBinding(unit, "Mockito")
+                && MockitoReceiverClassifier.isTypeReceiver(call.getScope().orElseThrow());
+        if (!scope.isEmpty() || unit.findAll(MethodDeclaration.class).stream()
+                .anyMatch(method -> "mock".equals(method.getNameAsString()))) return false;
+        var explicit = unit.getImports().stream().filter(imported -> imported.isStatic() && !imported.isAsterisk()
+                && "mock".equals(imported.getName().getIdentifier())).toList();
+        if (!explicit.isEmpty()) return explicit.stream().allMatch(imported ->
+                "org.mockito.Mockito.mock".equals(imported.getNameAsString()));
+        return unit.getImports().stream().anyMatch(imported -> imported.isStatic() && imported.isAsterisk()
+                && "org.mockito.Mockito".equals(imported.getNameAsString()));
+    }
+
+    private boolean isMockitoMockAnnotation(AnnotationExpr annotation, CompilationUnit unit) {
+        return "org.mockito.Mock".equals(annotation.getNameAsString())
+                || "Mock".equals(annotation.getNameAsString()) && hasMockitoTypeBinding(unit, "Mock");
+    }
+
+    private boolean hasMockitoTypeBinding(CompilationUnit unit, String simpleName) {
+        if (unit.findAll(TypeDeclaration.class).stream().anyMatch(type -> simpleName.equals(type.getNameAsString())))
+            return false;
+        var explicit = unit.getImports().stream().filter(imported -> !imported.isStatic() && !imported.isAsterisk()
+                && simpleName.equals(imported.getName().getIdentifier())).toList();
+        if (!explicit.isEmpty()) return explicit.stream().allMatch(imported ->
+                ("org.mockito." + simpleName).equals(imported.getNameAsString()));
+        return unit.getImports().stream().anyMatch(imported -> !imported.isStatic() && imported.isAsterisk()
+                && "org.mockito".equals(imported.getNameAsString()));
     }
 
     private List<String> exceptionPreconditionWarnings(String code, MethodModel methodModel) {
@@ -507,11 +607,15 @@ public class GeneratedTestCodePostProcessor {
     public static final class ProcessedCode {
         private final String code;
         private final List<String> warnings;
+        private final List<TestCodeNormalizationPipeline.Edit> normalizationEdits;
 
-        private ProcessedCode(String code, List<String> warnings) {
+        private ProcessedCode(String code, List<String> warnings, List<TestCodeNormalizationPipeline.Edit> edits) {
             this.code = code;
             this.warnings = warnings;
+            this.normalizationEdits = List.copyOf(edits);
         }
+
+        public List<TestCodeNormalizationPipeline.Edit> getNormalizationEdits() { return normalizationEdits; }
 
         public String getCode() {
             return code;

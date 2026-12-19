@@ -9,6 +9,33 @@ import java.util.List;
  * 它与同包内的模型、生成器或 UI 组件协作，但自身只保留当前层级需要承担的职责。
  */
 public class TestScenario {
+    private boolean requiresModelPlanning;
+    public boolean isRequiresModelPlanning(){return requiresModelPlanning;}
+    public void setRequiresModelPlanning(boolean value){requiresModelPlanning=value;}
+    private String scenarioId = "";
+    private ScenarioReadiness readiness = ScenarioReadiness.NEEDS_CONFIRMATION;
+    private boolean readinessAssessed;
+    private String readinessReason = "";
+    private List<ScenarioEvidence> evidenceReferences = new ArrayList<>();
+    public String getScenarioId() { return scenarioId == null ? "" : scenarioId; }
+    public void setScenarioId(String value) { scenarioId = value == null ? "" : value; }
+    public ScenarioReadiness getReadiness() { return readiness == null ? ScenarioReadiness.NEEDS_CONFIRMATION : readiness; }
+    public void setReadiness(ScenarioReadiness value) { readiness = value == null ? ScenarioReadiness.NEEDS_CONFIRMATION : value; }
+    public boolean isReadinessAssessed() { return readinessAssessed; }
+    public void setReadinessAssessed(boolean value) { readinessAssessed = value; }
+    public String getReadinessReason() { return readinessReason == null ? "" : readinessReason; }
+    public void setReadinessReason(String value) { readinessReason = value == null ? "" : value; }
+    public List<ScenarioEvidence> getEvidenceReferences() { return evidenceReferences == null ? List.of() : List.copyOf(evidenceReferences); }
+    public void setEvidenceReferences(List<ScenarioEvidence> values) { evidenceReferences = values == null ? new ArrayList<>() : new ArrayList<>(values); }
+    private java.util.Set<TestStrategy> strategies = new java.util.LinkedHashSet<>();
+    private java.util.Map<String, String> inputValues = new java.util.LinkedHashMap<>();
+    private List<String> targetConditions = new ArrayList<>();
+    public java.util.Set<TestStrategy> getStrategies() { return java.util.Set.copyOf(strategies); }
+    public void setStrategies(java.util.Set<TestStrategy> value) { strategies = new java.util.LinkedHashSet<>(value); }
+    public java.util.Map<String, String> getInputValues() { return java.util.Map.copyOf(inputValues); }
+    public void setInputValues(java.util.Map<String, String> value) { inputValues = new java.util.LinkedHashMap<>(value); }
+    public List<String> getTargetConditions() { return List.copyOf(targetConditions); }
+    public void setTargetConditions(List<String> value) { targetConditions = new ArrayList<>(value); }
     /** 场景名或参数名，生成测试方法名和参数映射时会使用。 */
     private String name;
     /** UI 展示使用的中文场景名，避免中文进入 Java 方法标识符。 */
@@ -267,5 +294,30 @@ public class TestScenario {
     public void setEvidenceScopedFailingTests(List<String> evidenceScopedFailingTests) {
         this.evidenceScopedFailingTests = evidenceScopedFailingTests == null
                 ? new ArrayList<>() : new ArrayList<>(evidenceScopedFailingTests);
+    }
+
+    /** Detached editable inputs for a background execution task. */
+    public TestScenario copy() {
+        var copy = new TestScenario();
+        copy.requiresModelPlanning=requiresModelPlanning;
+        copy.scenarioId = scenarioId; copy.readiness = readiness; copy.readinessAssessed = readinessAssessed;
+        copy.readinessReason = readinessReason; copy.evidenceReferences = new ArrayList<>(getEvidenceReferences());
+        copy.name = name;
+        copy.displayNameCn = displayNameCn;
+        copy.methodNameEn = methodNameEn;
+        copy.type = type;
+        copy.description = description;
+        copy.inputExpressions = inputExpressions == null ? new ArrayList<>() : new ArrayList<>(inputExpressions);
+        copy.expectedAssertions = expectedAssertions == null ? new ArrayList<>() : new ArrayList<>(expectedAssertions);
+        copy.coveredBranches = coveredBranches == null ? new ArrayList<>() : new ArrayList<>(coveredBranches);
+        copy.oracleKind = oracleKind;
+        copy.oracleEvidence = oracleEvidence;
+        copy.oracleConfidence = oracleConfidence;
+        copy.evidenceScopedFailingTests = evidenceScopedFailingTests == null ? new ArrayList<>() : new ArrayList<>(evidenceScopedFailingTests);
+        copy.enabled = enabled;
+        copy.strategies = new java.util.LinkedHashSet<>(strategies);
+        copy.inputValues = new java.util.LinkedHashMap<>(inputValues);
+        copy.targetConditions = new ArrayList<>(targetConditions);
+        return copy;
     }
 }

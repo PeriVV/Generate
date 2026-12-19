@@ -3,13 +3,15 @@ package com.casc.unittestagent.parser;
 import com.casc.unittestagent.model.ClassModel;
 import com.casc.unittestagent.model.DependencyModel;
 import com.casc.unittestagent.model.MethodModel;
+import com.casc.unittestagent.model.MethodModel.ConstructorBinding;
 import com.casc.unittestagent.model.ParameterModel;
 import com.casc.unittestagent.model.SkippedMethodModel;
+import com.casc.unittestagent.util.CodeFingerprint;
 import com.github.javaparser.JavaParser;
 import com.github.javaparser.ParseResult;
-import com.github.javaparser.ParseStart;
 import com.github.javaparser.ParserConfiguration;
-import com.github.javaparser.Providers;
+import com.github.javaparser.Position;
+import com.github.javaparser.Range;
 import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.ast.ImportDeclaration;
 import com.github.javaparser.ast.body.ClassOrInterfaceDeclaration;
@@ -37,6 +39,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
 /**
@@ -45,6 +48,8 @@ import java.util.regex.Pattern;
  * 它与同包内的模型、生成器或 UI 组件协作，但自身只保留当前层级需要承担的职责。
  */
 public class JavaSourceAnalyzer {
+    private static final Set<String> VALUE_TYPES = Set.of("String", "CharSequence", "Object", "Class",
+            "Integer", "Long", "Double", "Float", "Byte", "Short", "Boolean", "Character");
     /** 匹配类型文本里的裸标识符（前面不是点、字母数字、下划线或 $），用于嵌套类型限定改写。 */
     private static final Pattern NESTED_NAME_PATTERN = Pattern.compile("(?<![.\\w$])([A-Za-z_$][\\w$]*)");
     /** 约束提取器，负责识别 if 条件中的参数限制。 */
@@ -84,15 +89,14 @@ public class JavaSourceAnalyzer {
     /**
      * 按光标所在源码行精确选择方法，避免内部类或重载方法仅凭名称匹配到错误声明。
      */
-    @SuppressWarnings("unchecked")
     public MethodModel analyze(String sourceText, String preferredMethodName, int preferredSourceLine) {
-        ParseResult<CompilationUnit> parseResult = javaParser.parse(ParseStart.COMPILATION_UNIT, Providers.provider(sourceText));
-        if (!parseResult.isSuccessful() || parseResult.getResult().isEmpty()) {
-            throw new IllegalStateException(parseFailureMessage(parseResult));
-        }
+        return analyze(sourceText, preferredMethodName, preferredSourceLine, -1);
+    }
 
-        CompilationUnit compilationUnit = parseResult.getResult().get();
-        MethodDeclaration methodDeclaration = findMethod(compilationUnit, preferredMethodName, preferredSourceLine);
+    @SuppressWarnings("unchecked")
+    public MethodModel analyze(String sourceText, String preferredMethodName, int preferredSourceLine, int sourceColumn) {
+        CompilationUnit compilationUnit = parse(sourceText);
+        MethodDeclaration methodDeclaration = findMethod(compilationUnit, preferredMethodName, preferredSourceLine, sourceColumn);
         if (methodDeclaration == null) {
             throw new IllegalStateException("当前 Java 文件中未找到可分析的方法。");
         }
@@ -102,18 +106,80 @@ public class JavaSourceAnalyzer {
             throw new IllegalStateException("当前 Java 文件中未找到类。");
         }
 
-        return toMethodModel(compilationUnit, classDeclaration.get(), methodDeclaration);
+        var model = toMethodModel(compilationUnit, classDeclaration.get(), methodDeclaration,
+                constructorBindings(classDeclaration.get()));
+        model.setAnalyzedSourceHash(CodeFingerprint.sha256(sourceText));
+        return model;
+    }
+
+    private CompilationUnit parse(String sourceText) {
+        ParseResult<CompilationUnit> result = javaParser.parse(sourceText);
+        if (!result.isSuccessful() || result.getResult().isEmpty()) {
+            throw new IllegalStateException(parseFailureMessage(result));
+        }
+        return result.getResult().get();
+    }
+
+    /** 批量选择时只枚举声明，逐项交给收集器，以便达到上限或取消时立即停止。 */
+    public void scanTargets(String sourceText, Consumer<String> onTarget, Consumer<String> onSkipped,
+                            Runnable checkCancelled) {
+        CompilationUnit unit = parse(sourceText);
+        boolean foundClass = false;
+        for (var type : unit.getTypes()) {
+            checkCancelled.run();
+            if (!(type instanceof ClassOrInterfaceDeclaration owner)) continue;
+            foundClass = true;
+            String name = owner.getNameAsString();
+            if (owner.isInterface() || owner.isAbstract()) {
+                onSkipped.accept("#" + name + "：接口或抽象类需要先指定具体实现。");
+                continue;
+            }
+            String qualified = qualifiedName(unit, owner);
+            Set<String> fields = classFieldNames(owner);
+            if (owner.getMethods().isEmpty()) onSkipped.accept("#" + name + "：没有声明方法。");
+            for (MethodDeclaration method : owner.getMethods()) {
+                checkCancelled.run();
+                String reason = skipReason(method, fields);
+                if (reason != null) onSkipped.accept("#" + name + "." + displaySignature(method) + "：" + reason);
+                else onTarget.accept(methodId(qualified, method));
+            }
+        }
+        if (!foundClass) onSkipped.accept("：当前批量范围仅支持顶层普通类。");
+    }
+
+    /** 严格匹配批量选择时的类名和擦除签名，只为命中的声明提取依赖、约束和调用关系。 */
+    public MethodModel analyzeTargetMethod(String sourceText, String targetId) {
+        if (targetId == null || !targetId.contains("#")) throw new IllegalArgumentException("缺少精确方法标识。");
+        String expectedOwner = targetId.substring(0, targetId.indexOf('#'));
+        CompilationUnit unit = parse(sourceText);
+        for (var type : unit.getTypes()) {
+            if (!(type instanceof ClassOrInterfaceDeclaration owner) || owner.isInterface() || owner.isAbstract()
+                    || !expectedOwner.equals(qualifiedName(unit, owner))) continue;
+            for (MethodDeclaration method : owner.getMethods()) {
+                if (!targetId.equals(methodId(expectedOwner, method))) continue;
+                if (skipReason(method, classFieldNames(owner)) != null) break;
+                MethodModel model = toMethodModel(unit, owner, method, constructorBindings(owner));
+                model.setAnalyzedSourceHash(CodeFingerprint.sha256(sourceText));
+                return model;
+            }
+        }
+        throw new IllegalStateException("方法已变更或不在批量生成范围内：" + targetId);
+    }
+
+    private String qualifiedName(CompilationUnit unit, ClassOrInterfaceDeclaration owner) {
+        return unit.getPackageDeclaration().map(pkg -> pkg.getNameAsString() + ".").orElse("")
+                + owner.getNameAsString();
+    }
+
+    private String methodId(String owner, MethodDeclaration method) {
+        return owner + "#" + method.getNameAsString() + "(" + erasedParameterTypes(method) + ")";
     }
 
     /**
      * 一次解析当前顶层具体类，并为所有符合范围的方法构建 MethodModel。
      */
     public ClassModel analyzeClass(String sourceText, String preferredClassName, int preferredSourceLine) {
-        ParseResult<CompilationUnit> parseResult = javaParser.parse(ParseStart.COMPILATION_UNIT, Providers.provider(sourceText));
-        if (!parseResult.isSuccessful() || parseResult.getResult().isEmpty()) {
-            throw new IllegalStateException(parseFailureMessage(parseResult));
-        }
-        CompilationUnit compilationUnit = parseResult.getResult().get();
+        CompilationUnit compilationUnit = parse(sourceText);
         ClassOrInterfaceDeclaration classDeclaration = findTopLevelClass(
                 compilationUnit, preferredClassName, preferredSourceLine);
         if (classDeclaration == null) {
@@ -143,8 +209,7 @@ public class JavaSourceAnalyzer {
                 .map(declaration -> declaration.getName().asString()).orElse("");
         classModel.setPackageName(packageName);
         classModel.setClassName(classDeclaration.getNameAsString());
-        classModel.setQualifiedName(packageName.isBlank() ? classDeclaration.getNameAsString()
-                : packageName + "." + classDeclaration.getNameAsString());
+        classModel.setQualifiedName(qualifiedName(compilationUnit, classDeclaration));
         classModel.setImports(extractImports(compilationUnit));
         classDeclaration.getRange().ifPresent(range -> {
             classModel.setSourceStartLine(range.begin.line);
@@ -158,13 +223,17 @@ public class JavaSourceAnalyzer {
         List<MethodModel> methods = new ArrayList<>();
         List<SkippedMethodModel> skipped = new ArrayList<>();
         Set<String> fieldNames = classFieldNames(classDeclaration);
+        var bindings = constructorBindings(classDeclaration);
+        String sourceHash = CodeFingerprint.sha256(sourceText);
         for (MethodDeclaration method : classDeclaration.getMethods()) {
             String reason = skipReason(method, fieldNames);
             if (reason != null) {
                 skipped.add(new SkippedMethodModel(displaySignature(method), reason));
                 continue;
             }
-            methods.add(toMethodModel(compilationUnit, classDeclaration, method));
+            var model = toMethodModel(compilationUnit, classDeclaration, method, bindings);
+            model.setAnalyzedSourceHash(sourceHash);
+            methods.add(model);
         }
         classModel.setMethods(methods);
         classModel.setSkippedMethods(skipped);
@@ -174,24 +243,93 @@ public class JavaSourceAnalyzer {
         return classModel;
     }
 
+    /** Only direct, one-to-one assignments establish which field belongs in each constructor slot. */
+    private List<ConstructorBinding> constructorBindings(ClassOrInterfaceDeclaration owner) {
+        if (!owner.isTopLevelType() || owner.isAbstract() || owner.isInterface()
+                || !owner.getTypeParameters().isEmpty()) return List.of();
+        var constructors = owner.getConstructors().stream().filter(c -> !c.isPrivate()).toList();
+        if (constructors.size() != 1) return List.of();
+        var ctor = constructors.get(0);
+        if (ctor.getParameters().size() < 2 || !ctor.getThrownExceptions().isEmpty()
+                || !ctor.getTypeParameters().isEmpty() || ctor.getParameters().stream().anyMatch(Parameter::isVarArgs))
+            return List.of();
+        var fields = new LinkedHashMap<String, VariableDeclarator>();
+        owner.getFields().stream().filter(field -> !field.isStatic()).forEach(field ->
+                field.getVariables().forEach(variable -> fields.put(variable.getNameAsString(), variable)));
+        var parameters = new LinkedHashMap<String, Parameter>();
+        ctor.getParameters().forEach(parameter -> parameters.put(parameter.getNameAsString(), parameter));
+        var byParameter = new LinkedHashMap<String, ConstructorBinding>();
+        for (Statement statement : ctor.getBody().getStatements()) {
+            if (!(statement instanceof ExpressionStmt expression)
+                    || !(expression.getExpression() instanceof AssignExpr assignment)
+                    || assignment.getOperator() != AssignExpr.Operator.ASSIGN
+                    || !(assignment.getValue() instanceof NameExpr source)) return List.of();
+            String name;
+            if (assignment.getTarget() instanceof FieldAccessExpr target && target.getScope().isThisExpr()
+                    && target.getScope().asThisExpr().getTypeName().isEmpty()) name = target.getNameAsString();
+            else if (assignment.getTarget() instanceof NameExpr target && !parameters.containsKey(target.getNameAsString()))
+                name = target.getNameAsString();
+            else return List.of();
+            var field = fields.remove(name);
+            var parameter = parameters.get(source.getNameAsString());
+            if (field == null || parameter == null || !field.getType().asString().equals(parameter.getType().asString()))
+                return List.of();
+            var binding = new ConstructorBinding(name, field.getType().toString());
+            if (byParameter.put(source.getNameAsString(), binding) != null) return List.of();
+        }
+        if (byParameter.size() != ctor.getParameters().size()) return List.of();
+        return parameters.keySet().stream().map(byParameter::get).toList();
+    }
+
+    /** Keep required peers visible when the method calls just one collaborator of a repeated type. */
+    private void includeConstructorPeers(MethodModel model) {
+        var slots = model.getConstructorBindings();
+        var dependencies = model.getDependencies();
+        if (slots.isEmpty() || dependencies.isEmpty()) return;
+        var byName = new LinkedHashMap<String, DependencyModel>();
+        dependencies.forEach(d -> byName.put(d.getFieldName(), d));
+        var peers = new HashSet<String>();
+        for (var slot : slots) {
+            var dependency = byName.get(slot.fieldName());
+            if (dependency == null || dependency.isMethodParameter() || dependency.isInternallyOwned()
+                    || dependency.getCalledMethods().isEmpty() || !slot.type().equals(dependency.getFieldType())) continue;
+            String raw = eraseType(slot.type());
+            if (!raw.startsWith("java.lang.") && !VALUE_TYPES.contains(raw)) peers.add(raw);
+        }
+        if (peers.isEmpty()) return;
+        var reserved = new HashSet<>(byName.keySet());
+        model.getParameters().forEach(p -> reserved.add(p.getName()));
+        for (var slot : slots) {
+            if (reserved.contains(slot.fieldName()) || !peers.contains(eraseType(slot.type()))) continue;
+            var dependency = new DependencyModel();
+            dependency.setFieldName(slot.fieldName());
+            dependency.setFieldType(slot.type());
+            dependency.setDependencyType("UNKNOWN");
+            dependencies.add(dependency);
+        }
+    }
+
     private MethodModel toMethodModel(CompilationUnit compilationUnit,
                                       ClassOrInterfaceDeclaration classDeclaration,
-                                      MethodDeclaration methodDeclaration) {
+                                      MethodDeclaration methodDeclaration, List<ConstructorBinding> bindings) {
         MethodModel model = new MethodModel();
         model.setLanguage("Java");
         model.setPackageName(compilationUnit.getPackageDeclaration().map(declaration -> declaration.getName().asString()).orElse(""));
         model.setClassName(classDeclaration.getNameAsString());
         model.setMethodName(methodDeclaration.getNameAsString());
+        methodDeclaration.getName().getBegin().ifPresent(position -> model.setNamePosition(position.line, position.column));
         model.setReturnType(methodDeclaration.getType().toString());
         model.setAccessModifier(accessModifier(methodDeclaration));
         model.setProtectedMethod(methodDeclaration.isProtected());
         model.setStaticMethod(methodDeclaration.isStatic());
+        model.setOwnerInterface(classDeclaration.isInterface());
+        model.setOwnerAbstract(classDeclaration.isAbstract());
         model.setSignature(displaySignature(methodDeclaration));
-        String owner = model.getPackageName() == null || model.getPackageName().isBlank()
-                ? model.getClassName() : model.getPackageName() + "." + model.getClassName();
-        model.setMethodId(owner + "#" + methodDeclaration.getNameAsString() + "("
-                + erasedParameterTypes(methodDeclaration) + ")");
+        model.setMethodId(methodId(qualifiedName(compilationUnit, classDeclaration), methodDeclaration));
         model.setImports(extractImports(compilationUnit));
+        model.setSourceTypeNames(compilationUnit.getTypes().stream().map(t -> t.getNameAsString()).toList());
+        model.setTypeVariables(java.util.stream.Stream.concat(classDeclaration.getTypeParameters().stream(),
+                methodDeclaration.getTypeParameters().stream()).map(t -> t.getNameAsString()).distinct().toList());
         model.setThrownExceptions(extractThrownExceptions(methodDeclaration));
         model.setMethodBodyText(methodDeclaration.getBody().map(Object::toString).orElse(""));
         methodDeclaration.getRange().ifPresent(range -> {
@@ -203,9 +341,14 @@ public class JavaSourceAnalyzer {
         model.setConstraints(constraintExtractor.extract(methodDeclaration));
         model.setBranches(constraintExtractor.extractBranches(methodDeclaration));
         model.setDependencies(dependencyExtractor.extract(classDeclaration, methodDeclaration));
+        if (!model.isStaticMethod() && methodDeclaration.getParentNode().orElse(null) == classDeclaration)
+            model.setConstructorBindings(bindings);
         model.setUsages(methodUsageExtractor.extract(classDeclaration, methodDeclaration));
         model.setCallContexts(callContextExtractor.extract(classDeclaration, methodDeclaration));
         qualifyNestedTypes(model, classDeclaration);
+        CursorInputAnalyzer.collect(model, classDeclaration, methodDeclaration);
+        model.setValidationRules(SpringValidationAnalyzer.analyze(model, classDeclaration, methodDeclaration));
+        includeConstructorPeers(model);
         return model;
     }
 
@@ -224,6 +367,9 @@ public class JavaSourceAnalyzer {
         if (nestedPaths.isEmpty()) {
             return;
         }
+        model.setMemberClasses(owner.getMembers().stream().filter(member -> member.isClassOrInterfaceDeclaration())
+                .map(member -> member.asClassOrInterfaceDeclaration())
+                .map(member -> new MethodModel.MemberClass(member.getNameAsString(), member.isPrivate())).toList());
         model.setReturnType(qualifyNestedName(model.getReturnType(), nestedPaths));
         for (ParameterModel parameter : model.getParameters()) {
             parameter.setType(qualifyNestedName(parameter.getType(), nestedPaths));
@@ -231,6 +377,8 @@ public class JavaSourceAnalyzer {
         for (DependencyModel dependency : model.getDependencies()) {
             dependency.setFieldType(qualifyNestedName(dependency.getFieldType(), nestedPaths));
         }
+        model.setConstructorBindings(model.getConstructorBindings().stream().map(binding ->
+                new ConstructorBinding(binding.fieldName(), qualifyNestedName(binding.type(), nestedPaths))).toList());
     }
 
     /** 递归收集嵌套类型“简单名 → 顶层类.….嵌套名”路径；同名嵌套以外层第一个为准。 */
@@ -266,19 +414,20 @@ public class JavaSourceAnalyzer {
     private ClassOrInterfaceDeclaration findTopLevelClass(CompilationUnit compilationUnit,
                                                            String preferredClassName,
                                                            int preferredSourceLine) {
-        List<ClassOrInterfaceDeclaration> classes = compilationUnit.findAll(ClassOrInterfaceDeclaration.class,
-                declaration -> declaration.isTopLevelType());
+        List<ClassOrInterfaceDeclaration> classes = compilationUnit.getTypes().stream()
+                .filter(type -> type.isClassOrInterfaceDeclaration())
+                .map(type -> type.asClassOrInterfaceDeclaration()).toList();
+        // PSI 可以识别同一物理行中的多个顶层类，行号本身无法区分它们。
+        if (preferredClassName != null && !preferredClassName.isBlank()) {
+            return classes.stream().filter(type -> preferredClassName.equals(type.getNameAsString()))
+                    .findFirst().orElse(null);
+        }
         if (preferredSourceLine > 0) {
             Optional<ClassOrInterfaceDeclaration> byLine = classes.stream()
                     .filter(declaration -> declaration.getRange().map(range ->
                             range.begin.line <= preferredSourceLine && preferredSourceLine <= range.end.line).orElse(false))
                     .findFirst();
             if (byLine.isPresent()) return byLine.get();
-        }
-        if (preferredClassName != null && !preferredClassName.isBlank()) {
-            for (ClassOrInterfaceDeclaration declaration : classes) {
-                if (preferredClassName.equals(declaration.getNameAsString())) return declaration;
-            }
         }
         return classes.isEmpty() ? null : classes.get(0);
     }
@@ -317,6 +466,7 @@ public class JavaSourceAnalyzer {
         Expression expression = statements.get(0).asExpressionStmt().getExpression();
         if (!expression.isAssignExpr()) return false;
         AssignExpr assign = expression.asAssignExpr();
+        if (assign.getOperator() != AssignExpr.Operator.ASSIGN) return false;
         Optional<String> target = fieldName(assign.getTarget());
         return target.map(fieldNames::contains).orElse(false)
                 && assign.getValue().isNameExpr()
@@ -340,7 +490,9 @@ public class JavaSourceAnalyzer {
 
     private String displaySignature(MethodDeclaration method) {
         List<String> parameters = new ArrayList<>();
-        for (Parameter parameter : method.getParameters()) parameters.add(parameter.getType().asString());
+        for (Parameter parameter : method.getParameters()) {
+            parameters.add(parameter.getType().asString() + (parameter.isVarArgs() ? "..." : ""));
+        }
         return method.getNameAsString() + "(" + String.join(", ", parameters) + "): " + method.getType();
     }
 
@@ -348,7 +500,7 @@ public class JavaSourceAnalyzer {
         List<String> parameters = new ArrayList<>();
         for (Parameter parameter : method.getParameters()) {
             String erased = eraseType(parameter.getType().asString());
-            if (parameter.isVarArgs() && !erased.endsWith("[]")) erased += "[]";
+            if (parameter.isVarArgs()) erased += "[]";
             parameters.add(erased);
         }
         return String.join(",", parameters);
@@ -388,16 +540,21 @@ public class JavaSourceAnalyzer {
      */
     private MethodDeclaration findMethod(CompilationUnit compilationUnit,
                                          String preferredMethodName,
-                                         int preferredSourceLine) {
+                                         int preferredSourceLine, int sourceColumn) {
         List<MethodDeclaration> methods = compilationUnit.findAll(MethodDeclaration.class);
         if (preferredSourceLine > 0) {
+            Position caret = sourceColumn > 0 ? new Position(preferredSourceLine, sourceColumn) : null;
+            // Whitespace outside a declaration still belongs to the closest method on that line.
+            Comparator<MethodDeclaration> order = caret == null
+                    ? Comparator.comparingInt(method -> method.getRange().orElseThrow().getLineCount())
+                    : Comparator.comparingInt((MethodDeclaration method) -> columnDistance(method.getRange().orElseThrow(), caret))
+                            .thenComparing(method -> method.getRange().orElseThrow().begin, Comparator.reverseOrder());
             Optional<MethodDeclaration> atCaret = methods.stream()
                     .filter(method -> preferredMethodName == null || preferredMethodName.isBlank()
                             || preferredMethodName.equals(method.getNameAsString()))
                     .filter(method -> method.getRange().map(range ->
                             range.begin.line <= preferredSourceLine && preferredSourceLine <= range.end.line).orElse(false))
-                    .min(Comparator.comparingInt((MethodDeclaration method) -> method.getRange()
-                            .map(range -> range.end.line - range.begin.line).orElse(Integer.MAX_VALUE)));
+                    .min(order);
             if (atCaret.isPresent()) return atCaret.get();
         }
         if (preferredMethodName != null && !preferredMethodName.isBlank()) {
@@ -417,6 +574,12 @@ public class JavaSourceAnalyzer {
         return methods.isEmpty() ? null : methods.get(0);
     }
 
+    private static int columnDistance(Range range, Position caret) {
+        if (range.begin.isAfter(caret)) return range.begin.column - caret.column;
+        if (range.end.isBefore(caret)) return caret.column - range.end.column;
+        return 0;
+    }
+
     /**
      * 从方法声明中提取参数模型。
      * 引用类型本身不能证明 null 是合法输入；只有可空注解或源码中明确处理 null 的路径才标记为可空。
@@ -426,8 +589,8 @@ public class JavaSourceAnalyzer {
         for (Parameter parameter : methodDeclaration.getParameters()) {
             ParameterModel model = new ParameterModel();
             model.setName(parameter.getNameAsString());
-            model.setType(parameter.getType().toString());
-            model.setNullable(!parameter.getType().isPrimitiveType()
+            model.setType(parameter.getType().toString() + (parameter.isVarArgs() ? "[]" : ""));
+            model.setNullable((parameter.isVarArgs() || !parameter.getType().isPrimitiveType())
                     && (hasNullableAnnotation(parameter) || hasHandledNullPath(methodDeclaration, parameter.getNameAsString())));
             parameters.add(model);
         }
@@ -448,7 +611,7 @@ public class JavaSourceAnalyzer {
      * `if (value == null) throw ...` 是非空约束，由异常场景覆盖，不能再生成“正常处理 null”的虚假边界场景。
      */
     private boolean hasHandledNullPath(MethodDeclaration method, String parameterName) {
-        for (IfStmt ifStmt : method.findAll(IfStmt.class)) {
+        for (IfStmt ifStmt : method.findAll(IfStmt.class, node -> ConstraintExtractor.inMethodExecution(node, method))) {
             if (!ifStmt.getCondition().isBinaryExpr()) {
                 continue;
             }

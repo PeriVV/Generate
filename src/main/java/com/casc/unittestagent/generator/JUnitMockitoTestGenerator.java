@@ -7,8 +7,13 @@ import com.casc.unittestagent.model.MethodModel;
 import com.casc.unittestagent.model.MockStrategy;
 import com.casc.unittestagent.model.MockStrategyItem;
 import com.casc.unittestagent.model.ParameterModel;
+import com.casc.unittestagent.model.ProjectSymbolSnapshot;
 import com.casc.unittestagent.model.TestScenario;
 import com.casc.unittestagent.util.StringUtils;
+import com.github.javaparser.ParseProblemException;
+import com.github.javaparser.StaticJavaParser;
+import com.github.javaparser.ast.expr.CastExpr;
+import com.github.javaparser.ast.expr.VariableDeclarationExpr;
 import com.intellij.openapi.diagnostic.Logger;
 
 import java.math.BigDecimal;
@@ -30,11 +35,26 @@ public class JUnitMockitoTestGenerator {
     private static final Logger LOG = Logger.getInstance(JUnitMockitoTestGenerator.class);
     /** 测试数据生成器，负责按类型提供可写入源码的参数值。 */
     private final RandomTestDataGenerator dataGenerator = new RandomTestDataGenerator();
+    private ClasspathTypeProbe ownedTypeProbe;
 
     /** 注入真实 classpath 的可实例化探针，抑制 new 第三方接口/抽象类型。 */
     public void setTypeInstantiabilityProbe(java.util.function.Predicate<String> probe) {
+        if (ownedTypeProbe != null && ownedTypeProbe != probe) ownedTypeProbe.close();
+        ownedTypeProbe = probe instanceof ClasspathTypeProbe typed ? typed : null;
         dataGenerator.setTypeInstantiabilityProbe(probe);
     }
+
+    /**
+     * 项目测试 classpath 是否可用 Mockito。不可用时（joda-time/gson 等无 mockito 仓库）
+     * 生成代码不得引用 org.mockito——编译期被插件 classpath 掩盖、执行期 NoClassDefFoundError
+     * 整类崩溃。参数兜底退 null 字面量，零 mock 方法直构被测对象。
+     */
+    public void setMockitoAvailable(boolean available) {
+        mockitoAvailable = available;
+        dataGenerator.setMockitoAvailable(available);
+    }
+
+    private boolean mockitoAvailable = true;
 
     /**
      * 执行单元测试源码生成。
@@ -48,65 +68,202 @@ public class JUnitMockitoTestGenerator {
      * @return 生成流程结果或生成的测试文件模型
      */
     public GeneratedTestFile generate(MethodModel methodModel, List<TestScenario> scenarios, MockStrategy mockStrategy) {
-        GeneratedTestFile file = new GeneratedTestFile();
-        String testClassName = methodModel.getClassName() + "Test";
-        file.setPackageName(methodModel.getPackageName());
-        file.setClassName(testClassName);
-        file.setFileName(testClassName + ".java");
-        String content;
+        return generate(methodModel, scenarios, mockStrategy, null);
+    }
+
+    public GeneratedTestFile generate(MethodModel methodModel, List<TestScenario> scenarios, MockStrategy mockStrategy,
+                                      ProjectSymbolSnapshot symbols) {
         try {
-            content = buildContent(methodModel, scenarios == null ? new ArrayList<>() : scenarios, mockStrategy);
-        } catch (Exception ex) {
-            LOG.warn("UnitMind: generate test code failed", ex);
-            content = fallbackContent(methodModel);
+            GeneratedTestFile file = new GeneratedTestFile();
+            String testClassName = methodModel.getClassName() + "Test";
+            file.setPackageName(methodModel.getPackageName());
+            file.setClassName(testClassName);
+            file.setFileName(testClassName + ".java");
+            String content;
+            try {
+                content = buildContent(methodModel, scenarios == null ? new ArrayList<>() : scenarios, mockStrategy, symbols);
+            } catch (Exception ex) {
+                if (ex instanceof com.intellij.openapi.progress.ProcessCanceledException cancellation) throw cancellation;
+                LOG.warn("UnitMind: generate test code failed", ex);
+                content = fallbackContent(methodModel);
+            }
+            if (content == null || content.trim().isEmpty()) {
+                content = fallbackContent(methodModel);
+            }
+            file.setContent(content);
+            return file;
+        } finally {
+            if (ownedTypeProbe != null) ownedTypeProbe.close();
         }
-        if (content == null || content.trim().isEmpty()) {
-            content = fallbackContent(methodModel);
-        }
-        file.setContent(content);
-        return file;
     }
 
     /**
      * 组装完整测试类源码。
      * 这里集中处理包名、导入、Mock 字段、被测对象和每个测试方法的输出顺序。
      */
-    private String buildContent(MethodModel methodModel, List<TestScenario> scenarios, MockStrategy mockStrategy) {
+    private String buildContent(MethodModel methodModel, List<TestScenario> scenarios, MockStrategy mockStrategy,
+                                ProjectSymbolSnapshot symbols) {
         StringBuilder code = new StringBuilder();
         if (methodModel.getPackageName() != null && !methodModel.getPackageName().isBlank()) {
             code.append("package ").append(methodModel.getPackageName()).append(";\n\n");
         }
 
-        for (String importName : importsFor(methodModel, scenarios)) {
+        // import 区在字段区之前：先算好是否需要 Mockito 样板，避免无 mockito 仓库
+        // 引用 org.mockito（编译期被掩盖、执行期 NoClassDefFoundError 整类崩溃）。
+        String problem = MockCallSupport.accessProblem(methodModel);
+        if (!problem.isEmpty()) return code.append("class ").append(methodModel.getClassName())
+                .append("Test {\n    // ").append(problem).append("\n}\n").toString();
+        boolean hasFieldMocks = methodModel.getDependencies().stream()
+                .anyMatch(dependency -> mockitoAvailable && shouldGenerateFieldMock(dependency, mockStrategy));
+        boolean constructSubjectDirectly = !methodModel.isStaticMethod() && !hasFieldMocks
+                && (!mockitoAvailable || dataGenerator.hasInstantiabilityProbe()
+                        && dataGenerator.canInstantiate(methodModel.getClassName()));
+        // 接口/抽象被测主体：@InjectMocks 必抛 "Cannot instantiate ... interface/abstract"
+        // （包装成 Failed to release mocks 整类崩溃），直构也不可行。生成带说明的空测试类，
+        // 走诚实的"0 测试被发现"失败路径；具体实现类/匿名实现交给 LLM 路径。
+        if (!methodModel.isStaticMethod()
+                && (methodModel.isOwnerInterface() || methodModel.isOwnerAbstract())) {
+            return untestableSubjectContent(methodModel);
+        }
+        // @InjectMocks 的发出条件必须与 import 计算完全一致（此前有字段 mock 时也发
+        // @InjectMocks 但 import 只按无字段分支算，jackson 实测找不到符号）。
+        String construction = hasFieldMocks && !methodModel.isStaticMethod()
+                ? ExplicitMockConstruction.expression(methodModel, d -> shouldGenerateFieldMock(d, mockStrategy)).orElse(null)
+                : null;
+        boolean usesInjectMocks = !methodModel.isStaticMethod() && !constructSubjectDirectly && construction == null;
+        var lookup = OptionalLookup.find(methodModel, symbols).orElse(null);
+        for (String importName : importsFor(methodModel, symbols, hasFieldMocks, usesInjectMocks, lookup)) {
             code.append("import ").append(importName).append(";\n");
         }
         code.append("\n");
         code.append("import static org.junit.jupiter.api.Assertions.*;\n");
-        code.append("import static org.mockito.Mockito.*;\n\n");
+        if (mockitoAvailable) {
+            // 无 mockito 仓库（joda-time/gson 等）引用 org.mockito 是硬编译错误，
+            // 该 import 必须与 mockitoAvailable 同门（静态导入未使用时 JVM 惰性解析，
+            // 但沙箱 javac 对缺失包的 import 直接报错）。
+            code.append("import static org.mockito.Mockito.*;\n");
+        }
+        code.append("\n");
 
         code.append("class ").append(methodModel.getClassName()).append("Test {\n\n");
 
-        boolean hasFieldMocks = false;
         for (DependencyModel dependency : methodModel.getDependencies()) {
-            if (shouldGenerateFieldMock(dependency, mockStrategy)) {
-                hasFieldMocks = true;
+            if (mockitoAvailable && shouldGenerateFieldMock(dependency, mockStrategy)) {
                 code.append("    @Mock\n");
-                code.append("    private ").append(dependency.getFieldType()).append(" ").append(dependency.getFieldName()).append(";\n\n");
+                code.append("    private ").append(MockCallSupport.fieldType(methodModel, dependency))
+                        .append(" ").append(dependency.getFieldName()).append(";\n\n");
+            } else if (construction == null && !dependency.isInternallyOwned() && isUnmockableValueType(dependency.getFieldType())) {
+                // String/包装类型/Class 等 Mockito 禁止 mock 的值依赖：@Mock 会让
+                // initMocks 抛 "Cannot mock/spy class java.lang.String"（被包装成
+                // "Failed to release mocks"）并崩溃整个测试类。改为普通字段+字面量，
+                // @InjectMocks 注入 null 时仅该用例 NPE（可被闭环修复），类可运行。
+                code.append("    private ").append(dependency.getFieldType()).append(" ")
+                        .append(dependency.getFieldName()).append(" = ")
+                        .append(dataGenerator.forInput(methodModel, dependency.getFieldName(), dependency.getFieldType())
+                                .generateValidValueExpression(dependency.getFieldType()))
+                        .append(";\n\n");
             }
         }
 
-        String subjectName = StringUtils.lowerCamel(methodModel.getClassName());
+        String subjectName = availableName(methodModel, StringUtils.lowerCamel(methodModel.getClassName()), null);
         if (!methodModel.isStaticMethod()) {
-            code.append("    @InjectMocks\n");
-            code.append("    private ").append(methodModel.getClassName()).append(" ").append(subjectName).append(";\n\n");
+            if (construction != null) {
+                code.append("    private ").append(methodModel.getClassName()).append(" ").append(subjectName).append(";\n\n");
+            } else if (constructSubjectDirectly) {
+                code.append("    private ").append(methodModel.getClassName()).append(" ").append(subjectName)
+                        .append(dataGenerator.canInstantiate(methodModel.getClassName())
+                                ? " = new " + methodModel.getClassName() + "()" : "")
+                        .append(";\n\n");
+            } else {
+                code.append("    @InjectMocks\n");
+                code.append("    private ").append(methodModel.getClassName()).append(" ").append(subjectName).append(";\n\n");
+            }
         }
-        if (!methodModel.isStaticMethod() || hasFieldMocks) {
-            appendMockitoInitialization(code);
+        if (hasFieldMocks || usesInjectMocks) {
+            appendMockitoInitialization(code, subjectName, construction);
         }
 
+        var delegation = DirectOptionalDelegation.find(methodModel)
+                .filter(d -> mockitoAvailable && suppliesMock(d.dependency(), mockStrategy))
+                .orElse(null);
+        var branchPlanner = BranchMockPlan.prepare(methodModel);
+        var interactions = InteractionPlan.find(methodModel, symbols);
+        var validation = SpringValidationPlan.find(methodModel, symbols);
+        var cursorPlan = CursorInputPlan.find(methodModel, symbols);
+        var products = CheckedProductPlan.prepare(methodModel);
+        var enumPlan = EnumLookupPlan.find(methodModel, symbols);
+        var textPlan = construction == null ? null : DelimitedTextPlan.find(methodModel, symbols)
+                .filter(p -> shouldGenerateFieldMock(p.callback(), mockStrategy)).orElse(null);
         for (TestScenario scenario : scenarios) {
-            code.append("\n");
-            appendTestMethod(code, methodModel, scenario, subjectName, mockStrategy);
+            // _REASON 结尾的占位场景（"未生成异常/边界场景"）只用于场景页说明根因，
+            // 不应生成为真实测试——其占位输入是普通随机值，执行结果只会制造
+            // 误导性的 boundaryScenarioNotGeneratedForXxx 失败噪音。
+            if (!scenario.isEnabled() || scenario.isRequiresModelPlanning() || scenario.getType() != null && scenario.getType().endsWith("_REASON")) {
+                continue;
+            }
+            if (SpringValidationPlan.applies(scenario)) {
+                var interaction = validation.flatMap(plan -> plan.match(scenario, mockStrategy)).orElse(null);
+                appendInteraction(code, methodModel, scenario, subjectName, mockStrategy, interaction, true);
+                continue;
+            }
+            if (InteractionPlan.applies(scenario)) {
+                var interaction = interactions.flatMap(plan -> plan.match(scenario, d -> mockitoAvailable
+                        && suppliesMock(d, mockStrategy) && !explicitlyNull(d, scenario))).orElse(null);
+                appendInteraction(code, methodModel, scenario, subjectName, mockStrategy, interaction, false);
+                continue;
+            }
+            if (products.invalidInputs(scenario)) {
+                code.append("    // 乘积边界输入或源码已变化，请重新规划，防止意外分配过大的数组。\n");
+                continue;
+            }
+            var enumCase = enumPlan.flatMap(p -> p.match(scenario)).orElse(null);
+            if (enumCase == null && EnumLookupPlan.applies(scenario)) {
+                code.append("    // 枚举签名或场景输入已变更，请重新规划。\n");
+                continue;
+            }
+            String exceptionType = enumCase == null ? products.exceptionType(scenario)
+                    .orElseGet(() -> exceptionTypeFor(methodModel, scenario)) : enumCase.exceptionType();
+            if ("EXCEPTION".equals(scenario.getType()) && !OptionalLookup.applies(scenario) && exceptionType.isEmpty()) {
+                code.append("    // 缺少确定的目标异常类型，请核对抛出语句后补充断言。\n");
+                continue;
+            }
+            if (isEvidenceBackedOptionalScenario(scenario) && (delegation == null || explicitlyNull(delegation.dependency(), scenario))
+                    || OptionalLookup.applies(scenario) && !canArrangeLookup(lookup, scenario, mockStrategy)) {
+                code.append("    // 未确认可用的委托 Mock，无法验证 Optional 的透传结果，需补充测试准备。\n");
+                continue;
+            }
+            Map<String, String> values = valuesForScenario(methodModel, scenario);
+            var branch = branchPlanner.plan(scenario, values,
+                    d -> mockitoAvailable && suppliesMock(d, mockStrategy) && !explicitlyNull(d, scenario), symbols);
+            CursorInputPlan.Example cursor = null;
+            if (enumCase != null) {
+                branch = new BranchMockPlan(List.of(), enumCase.expected(), false);
+            } else if (CursorInputPlan.applies(scenario)) {
+                cursor = cursorPlan.flatMap(p -> p.match(scenario,
+                        d -> mockitoAvailable && shouldGenerateFieldMock(d, mockStrategy))).orElse(null);
+                if (cursor == null) {
+                    code.append("    // 读取位置、输入或工厂配置已变化，请重新规划有状态输入。\n");
+                    continue;
+                }
+                branch = cursor.answer();
+            } else if (DelimitedTextPlan.applies(scenario)) {
+                var example = textPlan == null ? null : textPlan.match(scenario).orElse(null);
+                if (example == null || !example.input().equals(values.get(textPlan.parameter()))) {
+                    code.append("    // 输入或回调配置已变化，请重新规划分隔符场景。\n");
+                    continue;
+                }
+                branch = new BranchMockPlan(example.stubs(), java.util.Optional.of(example.expected()), false);
+            } else if (textPlan != null && branch.expected().isEmpty() && !"EXCEPTION".equals(scenario.getType())) {
+                branch = new BranchMockPlan(branch.stubs(), textPlan.earlyResult(methodModel, values), false);
+            } else if (products.plan().isPresent() && branch.expected().isEmpty()) {
+                branch = new BranchMockPlan(branch.stubs(), products.expected(values), false);
+            }
+            if (BranchMockPlan.requiresStub(scenario) && branch.stubs().isEmpty()) {
+                code.append("    // 缺少可用的 Mock 或返回类型证据，请先检查依赖及分支条件。\n");
+                continue;
+            }
+            appendStrategyComment(code, scenario);
+            appendTestMethod(code, methodModel, scenario, subjectName, mockStrategy, delegation, lookup, branch, values, cursor, exceptionType);
         }
 
         if (isPrivateMethod(methodModel)) {
@@ -117,8 +274,55 @@ public class JUnitMockitoTestGenerator {
         return code.toString();
     }
 
-    private boolean shouldGenerateFieldMock(DependencyModel dependency, MockStrategy mockStrategy) {
-        if (dependency == null) {
+    /** 接口/抽象主体无法实例化：输出带原因说明的空测试类（编译通过、0 测试被发现）。 */
+    private String untestableSubjectContent(MethodModel methodModel) {
+        StringBuilder code = new StringBuilder();
+        if (methodModel.getPackageName() != null && !methodModel.getPackageName().isBlank()) {
+            code.append("package ").append(methodModel.getPackageName()).append(";\n\n");
+        }
+        code.append("import org.junit.jupiter.api.Test;\n\n");
+        code.append("class ").append(methodModel.getClassName()).append("Test {\n\n");
+        code.append("    // UnitMind：被测主体 ")
+                .append(methodModel.isOwnerInterface() ? "是接口" : "是抽象类")
+                .append("（").append(methodModel.getClassName()).append("），无法实例化——\n")
+                .append("    // Mockito 的 InjectMocks 构造注入会抛 Cannot instantiate（整类崩溃），直构也不可行。\n")
+                .append("    // 请选择具体实现类中的方法，或使用大模型路径生成匿名/替身实现。\n");
+        code.append("}\n");
+        return code.toString();
+    }
+
+    static boolean suppliesMock(DependencyModel dependency, MockStrategy strategy) {
+        if (shouldGenerateFieldMock(dependency, strategy)) return true;
+        if (dependency == null || !dependency.isMethodParameter() || dependency.isInternallyOwned()
+                || isUnmockableValueType(dependency.getFieldType()) || dependency.getFieldType().endsWith("[]")) return false;
+        var selected = strategyItem(dependency, strategy);
+        return selected != null && selected.isGenerate() && isLocalMockStrategy(selected.getMockitoStrategy());
+    }
+
+    private boolean canArrangeLookup(OptionalLookup lookup, TestScenario scenario, MockStrategy strategy) {
+        if (lookup == null || !lookup.matchesInputs(scenario)) return false;
+        if (OptionalLookup.BYPASS.equals(scenario.getOracleEvidence())) return lookup.nullPath() != null;
+        var dependency = lookup.query().dependency();
+        return mockitoAvailable && suppliesMock(dependency, strategy) && !explicitlyNull(dependency, scenario);
+    }
+
+    static boolean explicitlyNull(DependencyModel dependency, TestScenario scenario) {
+        if (dependency == null || !dependency.isMethodParameter()) return false;
+        String key = dependency.getFieldName();
+        return "null".equals(scenario.getInputValues().get(key))
+                || scenario.getCoveredBranches().contains(key + " == null")
+                || scenario.getCoveredBranches().contains("null == " + key);
+    }
+
+    static boolean shouldGenerateFieldMock(DependencyModel dependency, MockStrategy mockStrategy) {
+        if (dependency == null || dependency.isInternallyOwned()) {
+            return false;
+        }
+        // Mockito 在任何 mock maker 下都禁止 mock String/包装类型/Class——即使策略
+        // 选中也必须拦下，否则 initMocks 崩溃整个测试类（mybatis-3 实测）。
+        // 数组类型同样不可 mock（mock(char[].class) 运行期抛 MockitoException）。
+        if (isUnmockableValueType(dependency.getFieldType())
+                || (dependency.getFieldType() != null && dependency.getFieldType().endsWith("[]"))) {
             return false;
         }
         MockStrategyItem selected = strategyItem(dependency, mockStrategy);
@@ -138,7 +342,7 @@ public class JUnitMockitoTestGenerator {
         return !looksLikeDtoType(dependency.getFieldType()) && !looksLikePathType(dependency.getFieldType());
     }
 
-    private MockStrategyItem strategyItem(DependencyModel dependency, MockStrategy strategy) {
+    private static MockStrategyItem strategyItem(DependencyModel dependency, MockStrategy strategy) {
         if (dependency == null || strategy == null || strategy.getStrategyItems() == null) return null;
         String fieldName = dependency.getFieldName() == null ? "" : dependency.getFieldName();
         for (MockStrategyItem item : strategy.getStrategyItems()) {
@@ -152,24 +356,37 @@ public class JUnitMockitoTestGenerator {
         return null;
     }
 
-    private boolean startsWithReceiver(String expression, String receiver) {
+    private static boolean startsWithReceiver(String expression, String receiver) {
         return expression != null && receiver != null && !receiver.isBlank()
                 && (expression.startsWith(receiver + ".") || expression.startsWith(receiver + "("));
     }
 
-    private boolean isFieldMockStrategy(String strategy) {
+    /** Mockito 禁止 mock 的值类型：String/包装类型/Class/Object 与基本类型。 */
+    static boolean isUnmockableValueType(String type) {
+        String simple = type == null ? "" : type.replaceAll("<.*>", "").strip();
+        int dot = simple.lastIndexOf('.');
+        if (dot >= 0) simple = simple.substring(dot + 1);
+        return switch (simple) {
+            case "String", "CharSequence", "Integer", "Long", "Short", "Byte", "Character",
+                    "Double", "Float", "Boolean", "Class", "Object",
+                    "int", "long", "short", "byte", "char", "double", "float", "boolean" -> true;
+            default -> false;
+        };
+    }
+
+    private static boolean isFieldMockStrategy(String strategy) {
         if (strategy == null) return false;
         String value = strategy.replace(" ", "").toLowerCase();
         return "mock".equals(value) || "fieldmock".equals(value) || value.contains("字段级mock");
     }
 
-    private boolean isLocalMockStrategy(String strategy) {
+    private static boolean isLocalMockStrategy(String strategy) {
         if (strategy == null) return false;
         String value = strategy.replace(" ", "").toLowerCase();
         return value.contains("localmock") || value.contains("局部mock");
     }
 
-    private boolean looksLikeDtoType(String type) {
+    private static boolean looksLikeDtoType(String type) {
         String simple = simpleType(type);
         return simple.endsWith("Request")
                 || simple.endsWith("Response")
@@ -187,7 +404,7 @@ public class JUnitMockitoTestGenerator {
                 || simple.endsWith("Result");
     }
 
-    private boolean looksLikePathType(String type) {
+    private static boolean looksLikePathType(String type) {
         String simple = simpleType(type);
         return "Path".equals(simple)
                 || "File".equals(simple)
@@ -202,7 +419,7 @@ public class JUnitMockitoTestGenerator {
      */
     private String fallbackContent(MethodModel methodModel) {
         StringBuilder code = new StringBuilder();
-        String subjectName = StringUtils.lowerCamel(methodModel.getClassName());
+        String subjectName = availableName(methodModel, StringUtils.lowerCamel(methodModel.getClassName()), null);
         if (methodModel.getPackageName() != null && !methodModel.getPackageName().isBlank()) {
             code.append("package ").append(methodModel.getPackageName()).append(";\n\n");
         }
@@ -220,20 +437,26 @@ public class JUnitMockitoTestGenerator {
         imports.add("org.junit.jupiter.api.Test");
         if (!methodModel.isStaticMethod()) {
             imports.add("org.junit.jupiter.api.BeforeEach");
-            imports.add("org.mockito.InjectMocks");
-            imports.add("org.mockito.Mock");
-            imports.add("org.mockito.MockitoAnnotations");
+            if (mockitoAvailable) {
+                imports.add("org.mockito.InjectMocks");
+                imports.add("org.mockito.Mock");
+                imports.add("org.mockito.MockitoAnnotations");
+            }
         }
         for (String importName : imports) {
             code.append("import ").append(importName).append(";\n");
         }
         code.append("\nimport static org.junit.jupiter.api.Assertions.*;\n");
-        code.append("import static org.mockito.Mockito.*;\n\n");
+        if (mockitoAvailable) {
+            code.append("import static org.mockito.Mockito.*;\n");
+        }
+        code.append("\n");
         code.append("class ").append(methodModel.getClassName()).append("Test {\n\n");
-        if (!methodModel.isStaticMethod()) {
+        if (!methodModel.isStaticMethod() && mockitoAvailable) {
             for (DependencyModel dependency : methodModel.getDependencies()) {
                 if (dependency.isMethodParameter() || looksLikeDtoType(dependency.getFieldType())
-                        || looksLikePathType(dependency.getFieldType())) continue;
+                        || looksLikePathType(dependency.getFieldType())
+                        || isUnmockableValueType(dependency.getFieldType())) continue;
                 code.append("    @Mock\n");
                 code.append("    private ").append(dependency.getFieldType()).append(" ")
                         .append(dependency.getFieldName()).append(";\n\n");
@@ -241,7 +464,7 @@ public class JUnitMockitoTestGenerator {
             code.append("    @InjectMocks\n");
             code.append("    private ").append(methodModel.getClassName()).append(" ")
                     .append(subjectName).append(";\n\n");
-            appendMockitoInitialization(code);
+            appendMockitoInitialization(code, subjectName, null);
             code.append("\n");
         }
         code.append("    @Test\n");
@@ -252,7 +475,7 @@ public class JUnitMockitoTestGenerator {
         code.append(" {\n");
         code.append("        // TODO: UnitMind 暂未能完整推断该方法的依赖和断言，请根据业务补充测试数据。\n");
         for (ParameterModel parameter : methodModel.getParameters()) {
-            String value = compileSafeValueExpression(parameter.getType());
+            String value = compileSafeValueExpression(methodModel, parameter);
             if ("null".equals(value)) {
                 code.append("        // TODO: ").append(parameter.getType()).append(" 无法自动构造，请根据业务补充测试数据。\n");
             }
@@ -266,8 +489,9 @@ public class JUnitMockitoTestGenerator {
         if ("void".equals(methodModel.getReturnType())) {
             code.append("        assertDoesNotThrow(() -> ").append(invocation).append(");\n");
         } else {
-            code.append("        ").append(methodModel.getReturnType())
-                    .append(" result = assertDoesNotThrow(() -> ").append(invocation).append(");\n");
+            code.append("        ").append(declarationTypeFor(methodModel.getReturnType(), "value"))
+                    .append(" ").append(availableName(methodModel, "result", subjectName))
+                    .append(" = assertDoesNotThrow(() -> ").append(invocation).append(");\n");
         }
         code.append("    }\n");
         if (isPrivateMethod(methodModel)) {
@@ -296,35 +520,82 @@ public class JUnitMockitoTestGenerator {
         return Character.toUpperCase(text.charAt(0)) + text.substring(1);
     }
 
+    private static void appendStrategyComment(StringBuilder code, TestScenario scenario) {
+        code.append("\n");
+        if (!scenario.getStrategies().isEmpty()) code.append("    // UnitMind strategies: ")
+                .append(scenario.getStrategies().stream().sorted().map(Enum::name).collect(java.util.stream.Collectors.joining(", "))).append("\n");
+    }
+
+    /** Verify the effect after the real invocation, including a return or an expected exception. */
+    private void appendInteraction(StringBuilder code, MethodModel method, TestScenario scenario, String subjectName,
+                                   MockStrategy strategy, MockInteraction interaction, boolean preparesInputs) {
+        if (interaction == null || !mockitoAvailable) {
+            code.append("    // 缺少可用的 Mock，或交互签名、输入已变化，请核对并重新规划。\n");
+            return;
+        }
+        appendStrategyComment(code, scenario);
+        code.append("    @Test\n    void ").append(scenario.getMethodNameEn()).append("() throws Exception {\n");
+        if (!preparesInputs) appendInputVariables(code, method, valuesForScenario(method, scenario), strategy, scenario);
+        for (String stub : interaction.stubs()) code.append("        ").append(stub).append("\n");
+        if (!interaction.stubs().isEmpty()) code.append("\n");
+        String invocation = invocationExpression(method, subjectName, String.join(", ", argumentsFor(method, scenario.getInputValues())));
+        if (!interaction.exceptionType().isEmpty() && interaction.expectedValue().isEmpty()) {
+            appendExceptionCheck(code, interaction.exceptionType(), invocation, false);
+        } else if (interaction.expectedValue().isEmpty()) {
+            code.append("        ").append(invocation).append(";\n");
+        } else {
+            String actual = interaction.exceptionType().isEmpty() ? invocation
+                    : "assertThrows(" + interaction.exceptionType() + ".class, () -> " + invocation + ")";
+            code.append(interaction.identity() ? "        assertSame(" : "        assertEquals(")
+                    .append(interaction.expectedValue()).append(", ").append(actual).append(");\n");
+        }
+        for (String check : interaction.checks()) code.append("        ").append(check).append("\n");
+        code.append("    }\n");
+    }
+
     /**
      * 为单个场景追加测试方法源码。
      * 异常场景生成 assertThrows，普通场景根据返回类型选择直接调用或结果断言。
      */
-    private void appendTestMethod(StringBuilder code, MethodModel methodModel, TestScenario scenario, String subjectName, MockStrategy mockStrategy) {
+    private void appendTestMethod(StringBuilder code, MethodModel methodModel, TestScenario scenario,
+                                  String subjectName, MockStrategy mockStrategy, DirectOptionalDelegation delegation,
+                                  OptionalLookup lookup, BranchMockPlan branch, Map<String, String> values,
+                                  CursorInputPlan.Example cursor, String exceptionType) {
         code.append("    @Test\n");
         code.append("    void ").append(scenario.getMethodNameEn()).append("()");
-        if (requiresThrowsException(methodModel)) {
+        if (requiresThrowsException(methodModel) || !branch.stubs().isEmpty()) {
             code.append(" throws Exception");
         }
         code.append(" {\n");
 
-        Map<String, String> values = valuesForScenario(methodModel, scenario);
-        appendInputVariables(code, methodModel, values, mockStrategy);
+        if (cursor != null) {
+            for (var parameter : methodModel.getParameters()) {
+                code.append("        ").append(parameter.getType()).append(" ").append(parameter.getName())
+                        .append(" = ").append(cursor.inputs().get(parameter.getName())).append(";\n");
+            }
+            code.append("\n");
+        } else appendInputVariables(code, methodModel, values, mockStrategy, scenario);
 
-        if (isDirectOptionalDelegation(methodModel) && isEvidenceBackedOptionalScenario(scenario)) {
-            appendOptionalTestBody(code, methodModel, scenario, subjectName, values, mockStrategy);
+        if (delegation != null && isEvidenceBackedOptionalScenario(scenario)) {
+            appendOptionalTestBody(code, methodModel, scenario, subjectName, values, delegation);
             code.append("    }\n");
             return;
         }
 
         List<String> args = argumentsFor(methodModel, values);
         String invocation = invocationExpression(methodModel, subjectName, String.join(", ", args));
+        if (lookup != null && OptionalLookup.applies(scenario)) {
+            appendLookupBody(code, methodModel, scenario, subjectName, lookup, invocation);
+            code.append("    }\n");
+            return;
+        }
+        for (String stub : branch.stubs()) code.append("        ").append(stub).append("\n");
+        if (!branch.stubs().isEmpty()) code.append("\n");
 
         if ("EXCEPTION".equals(scenario.getType())) {
-            String exceptionType = exceptionTypeFor(methodModel, scenario);
-            code.append("        assertThrows(").append(exceptionType).append(".class, () -> {\n");
-            code.append("            ").append(invocation).append(";\n");
-            code.append("        });\n\n");
+            appendExceptionCheck(code, exceptionType, "{\n            " + invocation + ";\n        }",
+                    EnumLookupPlan.applies(scenario));
+            code.append("\n");
             code.append("    }\n");
             return;
         }
@@ -333,8 +604,19 @@ public class JUnitMockitoTestGenerator {
             code.append("        assertDoesNotThrow(() -> ").append(invocation).append(");\n");
         } else {
             String resultType = methodModel.getReturnType();
-            code.append("        ").append(resultType).append(" result = assertDoesNotThrow(() -> ")
+            String result = availableName(methodModel, "result", subjectName);
+            code.append("        ").append(declarationTypeFor(resultType, "value"))
+                    .append(" ").append(result).append(" = assertDoesNotThrow(() -> ")
                     .append(invocation).append(");\n");
+            var expected = branch.expected().or(() -> CharacterDigitPlan.expected(methodModel, values))
+                    .or(() -> SourceBackedExpectedValue.expected(methodModel, values));
+            if(expected.isPresent()) {
+                code.append("        // 根据当前实现生成的行为回归期望；业务契约仍需审阅。\n");
+                if (expected.get().equals("null")) code.append("        assertNull(").append(result).append(");\n");
+                else if (branch.expectSame()) code.append("        assertSame(").append(expected.get()).append(", ").append(result).append(");\n");
+                else code.append("        assertEquals(").append(expected.get()).append(", ").append(result).append(");\n");
+            }
+            if (cursor != null) for (String check : cursor.checks()) code.append("        ").append(check).append("\n");
         }
         code.append("    }\n");
     }
@@ -373,7 +655,70 @@ public class JUnitMockitoTestGenerator {
             applyCondition(values, methodModel, scenario.getCoveredBranches().get(0));
         }
 
+        if (!"EXCEPTION".equals(scenario.getType())) {
+            // 仅正常/边界场景对齐；EXCEPTION 场景的条件求解定向值（off=-1、start>end 等）
+            // 不能被覆盖——上一轮修复建立的严格不等式异常路径契约依赖它。
+            alignArrayOffsetLength(values, methodModel);
+        }
+        alignBooleanGuardDirection(values, methodModel, scenario);
+        for (String condition : scenario.getTargetConditions()) {
+            if (applyCondition(values, methodModel, condition)) continue;
+            String normalized = strip(condition);
+            boolean negative = normalized.startsWith("!"); String name = negative ? strip(normalized.substring(1)) : normalized;
+            if (methodModel.getParameters().stream().anyMatch(p -> p.getName().equals(name) && Set.of("boolean", "Boolean").contains(p.getType())))
+                values.put(name, negative ? "false" : "true");
+        }
+        // Generic safe-input alignment must not erase a selected concrete boundary example.
+        values.putAll(scenario.getInputValues());
         return values;
+    }
+
+    /**
+     * 数组 + off/len 参数对齐：数组解析型方法（parseInt(ch, off, len)）的偏移与
+     * 长度独立取值会越界。同方法存在 T[] 参数与名为 off/offset/index 或 len/length
+     * 的 int 参数时，钳 off=0、len=4（与数组字面量长度一致）。
+     */
+    private void alignArrayOffsetLength(Map<String, String> values, MethodModel methodModel) {
+        boolean hasArray = methodModel.getParameters().stream()
+                .anyMatch(parameter -> parameter.getType() != null && parameter.getType().endsWith("[]"));
+        if (!hasArray) return;
+        for (ParameterModel parameter : methodModel.getParameters()) {
+            String name = parameter.getName() == null ? "" : parameter.getName().toLowerCase();
+            if (!"int".equals(simpleType(parameter.getType()))) continue;
+            if (name.equals("off") || name.equals("offset") || name.equals("index")
+                    || name.equals("start") || name.equals("from")) {
+                values.put(parameter.getName(), "0");
+            } else if (name.equals("len") || name.equals("length") || name.equals("count")
+                    || name.equals("end") || name.equals("to")) {
+                values.put(parameter.getName(), "4");
+            }
+        }
+    }
+
+    /**
+     * 布尔守卫方向：applyCondition 文法不含裸布尔/取反条件，boolean 取值与场景
+     * 目标方向脱钩（抛硬币）。场景覆盖分支明确写 param == true / param == false /
+     * !param 时直接取该方向。
+     */
+    private void alignBooleanGuardDirection(Map<String, String> values,
+                                            MethodModel methodModel,
+                                            TestScenario scenario) {
+        if (scenario == null || scenario.getCoveredBranches() == null) return;
+        for (ParameterModel parameter : methodModel.getParameters()) {
+            if (!"boolean".equals(simpleType(parameter.getType()))) continue;
+            for (String branch : scenario.getCoveredBranches()) {
+                String compact = branch == null ? "" : branch.replaceAll("\\s+", "");
+                if (compact.equals(parameter.getName() + "==true")) {
+                    values.put(parameter.getName(), "true");
+                    break;
+                }
+                if (compact.equals(parameter.getName() + "==false")
+                        || compact.equals("!" + parameter.getName())) {
+                    values.put(parameter.getName(), "false");
+                    break;
+                }
+            }
+        }
     }
 
     private boolean hasDirectParameterRelation(MethodModel methodModel, String condition) {
@@ -424,7 +769,13 @@ public class JUnitMockitoTestGenerator {
             return "null";
         }
         if (isOptionalReturn(methodModel)) {
-            return stableOptionalInputValue(parameter);
+            return stableOptionalInputValue(methodModel, parameter);
+        }
+        // 数组参数优先取字面量：分析器预填充的 normalValues 对数组是 null，
+        // 被测方法首语句解引用即 NPE（commons-codec/jackson 实测全场 0 通过）。
+        if (parameter.getType() != null && parameter.getType().endsWith("[]")
+                && dataGenerator.arrayLiteralAvailable(parameter.getType())) {
+            return dataGenerator.forParameter(methodModel, parameter).generateValidValueExpression(parameter.getType());
         }
         if ("BOUNDARY".equals(scenario.getType()) && parameter.getBoundaryValues() != null && !parameter.getBoundaryValues().isEmpty()) {
             return parameter.getBoundaryValues().get(0);
@@ -432,14 +783,18 @@ public class JUnitMockitoTestGenerator {
         if (parameter.getNormalValues() != null && !parameter.getNormalValues().isEmpty()) {
             return parameter.getNormalValues().get(0);
         }
-        return dataGenerator.generateValueExpression(parameter.getType());
+        // 正常/边界场景兜底取值钳到非负区间（负值易随机命中 count<0 类守卫）；
+        // 异常场景保留全域取值以触发守卫分支。
+        return "EXCEPTION".equals(scenario.getType())
+                ? dataGenerator.forParameter(methodModel, parameter).generateValueExpression(parameter.getType())
+                : dataGenerator.forParameter(methodModel, parameter).generateValidValueExpression(parameter.getType());
     }
 
     /**
      * 为 Optional 查询场景生成稳定输入值。
      * 稳定值能让 when、被测方法调用和 verify 使用同一组变量，避免随机字面量造成未定义变量。
      */
-    private String stableOptionalInputValue(ParameterModel parameter) {
+    private String stableOptionalInputValue(MethodModel methodModel, ParameterModel parameter) {
         String type = simpleType(parameter.getType());
         if ("long".equals(type) || "Long".equals(type)) {
             return "1L";
@@ -451,7 +806,7 @@ public class JUnitMockitoTestGenerator {
             String name = parameter.getName() == null ? "" : parameter.getName().toLowerCase();
             return name.contains("owner") ? "\"owner_001\"" : "\"value_001\"";
         }
-        return dataGenerator.generateValueExpression(parameter.getType());
+        return dataGenerator.forParameter(methodModel, parameter).generateValueExpression(parameter.getType());
     }
 
     /**
@@ -461,24 +816,26 @@ public class JUnitMockitoTestGenerator {
     private void appendInputVariables(StringBuilder code,
                                       MethodModel methodModel,
                                       Map<String, String> values,
-                                      MockStrategy mockStrategy) {
+                                      MockStrategy mockStrategy, TestScenario scenario) {
         boolean hasInputVariable = false;
         for (ParameterModel parameter : methodModel.getParameters()) {
             DependencyModel dependency = methodParameterDependency(parameter.getName(), methodModel);
-            if (dependency != null && shouldGenerateFieldMock(dependency, mockStrategy)) {
+            boolean nullInput = explicitlyNull(dependency, scenario);
+            if (!nullInput && mockitoAvailable && shouldGenerateFieldMock(dependency, mockStrategy)) {
                 continue;
             }
             String expression = values.get(parameter.getName());
             expression = safeValueExpression(methodModel, parameter, expression);
             MockStrategyItem selected = strategyItem(dependency, mockStrategy);
-            if (dependency != null && selected != null && selected.isGenerate()
-                    && isLocalMockStrategy(selected.getMockitoStrategy())) {
-                expression = "mock(" + simpleType(parameter.getType()) + ".class)";
-            } else if (dependency != null && "null".equals(expression)
-                    && dependency.getCallExpressions() != null && !dependency.getCallExpressions().isEmpty()) {
-                expression = "mock(" + simpleType(parameter.getType()) + ".class)";
+            if (nullInput) {
+                expression = "null";
+            } else if (mockitoAvailable && suppliesMock(dependency, mockStrategy)) {
+                expression = "mock(" + parameter.getType().split("<", 2)[0].strip() + ".class)";
+            } else if (selected != null && !selected.isGenerate() && expression != null && expression.startsWith("mock(")) {
+                expression = "null";
+                code.append("        // 已关闭该参数的 Mock，请按业务需要提供真实对象。\n");
             }
-            code.append("        ").append(parameter.getType()).append(" ")
+            code.append("        ").append(declarationTypeFor(parameter.getType(), expression)).append(" ")
                     .append(parameter.getName()).append(" = ")
                     .append(expression).append(";\n");
             hasInputVariable = true;
@@ -486,6 +843,52 @@ public class JUnitMockitoTestGenerator {
         if (hasInputVariable) {
             code.append("\n");
         }
+    }
+
+    private void appendLookupBody(StringBuilder code, MethodModel method, TestScenario scenario, String subjectName,
+                                  OptionalLookup lookup, String invocation) {
+        if (OptionalLookup.BYPASS.equals(scenario.getOracleEvidence())) {
+            code.append(lookup.nullPath().createsObject() ? "        assertNotNull(" : "        assertNull(")
+                    .append(invocation).append(");\n");
+            return;
+        }
+        String call = lookup.query().dependency().getFieldName() + "." + lookup.query().call();
+        if (OptionalLookup.HIT.equals(scenario.getOracleEvidence())) {
+            String expected = availableName(method, "expectedValue", subjectName);
+            code.append("        ").append(method.getReturnType()).append(" ").append(expected).append(" = ")
+                    .append(optionalValueExpression(method, method.getReturnType())).append(";\n")
+                    .append("        when(").append(call).append(").thenReturn(java.util.Optional.of(").append(expected).append("));\n")
+                    .append("        assertSame(").append(expected).append(", ").append(invocation).append(");\n");
+            return;
+        }
+        code.append("        when(").append(call).append(").thenReturn(java.util.Optional.empty());\n");
+        if (!lookup.exceptionType().isBlank()) {
+            appendExceptionCheck(code, lookup.exceptionType(), invocation, false);
+        } else if ("null".equals(lookup.fallback())) {
+            code.append("        assertNull(").append(invocation).append(");\n");
+        } else {
+            code.append("        assertEquals(").append(lookup.fallback()).append(", ").append(invocation).append(");\n");
+        }
+    }
+
+    /** JUnit 5 versions predating assertThrowsExactly also support checking the class of the captured exception. */
+    private static void appendExceptionCheck(StringBuilder code, String type, String body, boolean exact) {
+        boolean strict = exact || Set.of("RuntimeException", "Exception", "Throwable", "Error",
+                "java.lang.RuntimeException", "java.lang.Exception", "java.lang.Throwable", "java.lang.Error").contains(type);
+        code.append("        ");
+        if (strict) code.append("assertEquals(").append(type).append(".class, ");
+        code.append("assertThrows(").append(type).append(".class, () -> ").append(body)
+                .append(strict ? ").getClass());\n" : ");\n");
+    }
+
+    static String availableName(MethodModel method, String base, String subjectName) {
+        Set<String> reserved = new LinkedHashSet<>();
+        method.getParameters().forEach(p -> reserved.add(p.getName()));
+        method.getDependencies().forEach(d -> reserved.add(d.getFieldName()));
+        if (subjectName != null) reserved.add(subjectName);
+        String candidate = base;
+        for (int suffix = 2; reserved.contains(candidate); suffix++) candidate = base + suffix;
+        return candidate;
     }
 
     /**
@@ -497,46 +900,49 @@ public class JUnitMockitoTestGenerator {
                                         TestScenario scenario,
                                         String subjectName,
                                         Map<String, String> values,
-                                        MockStrategy mockStrategy) {
-        DependencyModel dependency = directOptionalDependencyWithCall(methodModel);
-        if (dependency != null && !dependency.isMethodParameter()
-                && !shouldGenerateFieldMock(dependency, mockStrategy)) {
-            dependency = null;
+                                        DirectOptionalDelegation delegation) {
+        boolean present = "NORMAL".equals(scenario.getType());
+        String expected = availableName(methodModel, "expectedValue", subjectName);
+        String result = availableName(methodModel, "result", subjectName);
+        if (present) {
+            String valueType = optionalValueType(methodModel);
+            code.append("        ").append(declarationTypeFor(valueType, "value"))
+                    .append(" ").append(expected).append(" = ")
+                    .append(optionalValueExpression(methodModel, valueType)).append(";\n\n");
         }
-        String callExpression = dependency == null || dependency.getCallExpressions().isEmpty()
-                ? null
-                : directOptionalCallExpression(methodModel, dependency);
-
-        String valueType = optionalValueType(methodModel);
-        if ("NORMAL".equals(scenario.getType())) {
-            code.append("        ").append(valueType).append(" expectedValue = ")
-                    .append(optionalValueExpression(valueType)).append(";\n\n");
-            if (dependency != null && callExpression != null) {
-                code.append("        when(").append(dependency.getFieldName()).append(".").append(callExpression)
-                        .append(").thenReturn(Optional.of(expectedValue));\n\n");
-            }
-        } else {
-            if (dependency != null && callExpression != null) {
-                code.append("        when(").append(dependency.getFieldName()).append(".").append(callExpression)
-                        .append(").thenReturn(Optional.empty());\n\n");
-            }
-        }
+        code.append("        when(").append(delegation.dependency().getFieldName()).append(".").append(delegation.call())
+                .append(present ? ").thenReturn(Optional.of(" + expected + "));\n\n" : ").thenReturn(Optional.empty());\n\n");
 
         String invocation = invocationExpression(methodModel, subjectName, String.join(", ", argumentsFor(methodModel, values)));
-        code.append("        ").append(methodModel.getReturnType()).append(" result = ").append(invocation).append(";\n\n");
-        if ("NORMAL".equals(scenario.getType())) {
-            code.append("        assertTrue(result.isPresent());\n");
-            code.append("        assertSame(expectedValue, result.get());\n");
+        code.append("        ").append(declarationTypeFor(methodModel.getReturnType(), "value"))
+                .append(" ").append(result).append(" = ").append(invocation).append(";\n\n");
+        if (present) {
+            code.append("        assertTrue(").append(result).append(".isPresent());\n");
+            code.append("        assertSame(").append(expected).append(", ").append(result).append(".get());\n");
         } else {
-            code.append("        assertTrue(result.isEmpty());\n");
+            code.append("        assertFalse(").append(result).append(".isPresent());\n");
         }
     }
 
-    private String optionalValueExpression(String valueType) {
-        String generated = dataGenerator.generateValueExpression(valueType);
+    private String optionalValueExpression(MethodModel method, String valueType) {
+        var payload = dataGenerator.forInput(method, "optionalValue", valueType);
+        // Mockito cannot mock arrays. The payload only needs to be a non-null value of the declared type.
+        if (valueType.endsWith("[]")) {
+            if (dataGenerator.arrayLiteralAvailable(valueType)) return payload.generateValueExpression(valueType);
+            String arrayType = valueType.replaceAll("<.*>", "");
+            int first = arrayType.indexOf('[');
+            return "new " + arrayType.substring(0, first) + "[0]" + arrayType.substring(first + 2);
+        }
+        String rawType = valueType.split("<", 2)[0].strip();
+        switch (rawType) {
+            case "List", "java.util.List", "Collection", "java.util.Collection" -> { return "java.util.Collections.emptyList()"; }
+            case "Set", "java.util.Set" -> { return "java.util.Collections.emptySet()"; }
+            case "Map", "java.util.Map" -> { return "java.util.Collections.emptyMap()"; }
+        }
+        String generated = payload.generateValueExpression(valueType);
         if (generated == null || generated.isBlank() || "null".equals(generated)
-                || generated.startsWith("new ")) {
-            return "mock(" + simpleType(valueType) + ".class)";
+                || generated.equals("new " + rawType + "()") && !isUnmockableValueType(rawType)) {
+            return "mock(" + rawType + ".class)";
         }
         return generated;
     }
@@ -588,8 +994,8 @@ public class JUnitMockitoTestGenerator {
             if (index < 0) {
                 continue;
             }
-            String left = normalized.substring(0, index).trim();
-            String right = normalized.substring(index + operator.length()).trim();
+            String left = strip(normalized.substring(0, index));
+            String right = strip(normalized.substring(index + operator.length()));
             if (isParameter(methodModel, left) && isParameter(methodModel, right)) {
                 applyRelation(values, methodModel, left, right, operator);
                 return true;
@@ -621,8 +1027,8 @@ public class JUnitMockitoTestGenerator {
         if (leftParameter == null || rightParameter == null) {
             return;
         }
-        String low = dataGenerator.relationLowValue(leftParameter.getType());
-        String high = dataGenerator.relationHighValue(rightParameter.getType());
+        String low = dataGenerator.forParameter(methodModel, leftParameter).relationLowValue(leftParameter.getType());
+        String high = dataGenerator.forParameter(methodModel, rightParameter).relationHighValue(rightParameter.getType());
         if (">=".equals(operator) || ">".equals(operator) || "!=".equals(operator)) {
             values.put(left, high);
             values.put(right, low);
@@ -696,7 +1102,7 @@ public class JUnitMockitoTestGenerator {
         if (parameter == null) {
             return "\"test\"";
         }
-        return dataGenerator.generateValueExpression(parameter.getType());
+        return dataGenerator.forParameter(methodModel, parameter).generateValueExpression(parameter.getType());
     }
 
     private String nullComparedParameter(MethodModel methodModel, String condition, String operator) {
@@ -772,17 +1178,18 @@ public class JUnitMockitoTestGenerator {
 
     /**
      * 确定异常场景应断言的异常类型。
-     * 无法从分支模型匹配时退回 RuntimeException，保证生成代码仍有明确断言目标。
+     * 无法确认异常类型时交给调用者提示补充，避免无关异常误通过。
      */
-    private String exceptionTypeFor(MethodModel methodModel, TestScenario scenario) {
+    static String exceptionTypeFor(MethodModel methodModel, TestScenario scenario) {
+        if (!"EXCEPTION".equals(scenario.getType())) return "";
+        String type = "";
         for (BranchModel branch : methodModel.getBranches()) {
-            if (!scenario.getCoveredBranches().isEmpty() && scenario.getCoveredBranches().get(0).equals(branch.getCondition())) {
-                return branch.getExceptionType() == null || branch.getExceptionType().isBlank()
-                        ? "RuntimeException"
-                        : branch.getExceptionType();
+            if ("throw".equals(branch.getAction()) && scenario.getCoveredBranches().contains(branch.getCondition())) {
+                if (!branch.isExceptionTypeResolved() || (!type.isEmpty() && !type.equals(branch.getExceptionType()))) return "";
+                type = branch.getExceptionType();
             }
         }
-        return "RuntimeException";
+        return type;
     }
 
     /**
@@ -887,29 +1294,26 @@ public class JUnitMockitoTestGenerator {
      * 汇总测试类需要的 import。
      * 只复用被测源码已经出现的 import，避免为某类框架或业务类型写死兜底包名。
      */
-    private List<String> importsFor(MethodModel methodModel, List<TestScenario> scenarios) {
+    private List<String> importsFor(MethodModel methodModel, ProjectSymbolSnapshot symbols,
+                                    boolean hasFieldMocks, boolean usesInjectMocks, OptionalLookup lookup) {
         Set<String> imports = new LinkedHashSet<>();
-        String returnTypeImport = importForType(methodModel, methodModel.getReturnType());
-        if (returnTypeImport != null) {
-            imports.add(returnTypeImport);
-        }
+        if (lookup != null) addExceptionImport(imports, methodModel, lookup.exceptionType());
+        addTypeImports(imports, methodModel, symbols, methodModel.getReturnType());
         for (DependencyModel dependency : methodModel.getDependencies()) {
-            String importName = importForType(methodModel, dependency.getFieldType());
-            if (importName != null) {
-                imports.add(importName);
-            }
+            addTypeImports(imports, methodModel, symbols, dependency.getFieldType());
         }
         for (ParameterModel parameter : methodModel.getParameters()) {
-            String importName = importForType(methodModel, parameter.getType());
-            if (importName != null) {
-                imports.add(importName);
-            }
+            addTypeImports(imports, methodModel, symbols, parameter.getType());
         }
         imports.add("org.junit.jupiter.api.Test");
         imports.add("org.junit.jupiter.api.BeforeEach");
-        imports.add("org.mockito.Mock");
-        imports.add("org.mockito.MockitoAnnotations");
-        if (!methodModel.isStaticMethod()) {
+        if (hasFieldMocks || usesInjectMocks) {
+            imports.add("org.mockito.MockitoAnnotations");
+        }
+        if (hasFieldMocks) {
+            imports.add("org.mockito.Mock");
+        }
+        if (usesInjectMocks) {
             imports.add("org.mockito.InjectMocks");
         }
         // 异常场景使用 assertThrows(异常类型.class)，异常类型同样需要 import，
@@ -937,10 +1341,11 @@ public class JUnitMockitoTestGenerator {
         return new ArrayList<>(imports);
     }
 
-    private void appendMockitoInitialization(StringBuilder code) {
+    private void appendMockitoInitialization(StringBuilder code, String subjectName, String construction) {
         code.append("    @BeforeEach\n");
         code.append("    void initMockito() {\n");
         code.append("        MockitoAnnotations.initMocks(this);\n");
+        if (construction != null) code.append("        ").append(subjectName).append(" = ").append(construction).append(";\n");
         code.append("    }\n");
     }
 
@@ -953,6 +1358,9 @@ public class JUnitMockitoTestGenerator {
             return;
         }
         String trimmed = exceptionType.trim();
+        // Fixture.Missing is already qualified through the same-package subject.
+        if (trimmed.startsWith(methodModel.getClassName() + ".")
+                || trimmed.startsWith(methodModel.getPackageName() + "." + methodModel.getClassName() + ".")) return;
         String simple = simpleType(trimmed);
         if ("Exception".equals(simple) || "RuntimeException".equals(simple)
                 || "Error".equals(simple) || "Throwable".equals(simple)) {
@@ -972,13 +1380,101 @@ public class JUnitMockitoTestGenerator {
      * 根据简单类型查找源码中的 import。
      */
     private String importForType(MethodModel methodModel, String type) {
-        String simpleType = simpleType(type);
+        for (String simple : simpleNamesIn(type)) {
+            String resolved = resolveImport(methodModel, simple);
+            if (resolved != null) return resolved;
+        }
+        return null;
+    }
+
+    /**
+     * 把类型文本解析到的所有 import 加入集合。
+     * 必须分解泛型实参与数组元素：List<JavaType> 需要 List 与 JavaType 两个 import，
+     * 只按整段文本匹配会漏内层类型（jackson/HikariCP 实测生成代码编译失败）。
+     */
+    private void addTypeImports(Set<String> imports, MethodModel methodModel, ProjectSymbolSnapshot symbols, String type) {
+        for (String simple : simpleNamesIn(type)) {
+            // The IDE's class loader cannot resolve a user's package wildcard. Use the same
+            // unambiguous project type as the planner, without copying all wildcard imports.
+            if (symbols != null && methodModel.getImports().stream().anyMatch(i -> i.endsWith(".*"))) {
+                var candidates = ProjectTypeLookup.candidates(methodModel, symbols, simple);
+                if (candidates.size() > 1) continue;
+                if (candidates.size() == 1) {
+                    String qualified = candidates.get(0).getQualifiedName();
+                    if (!qualified.equals(simple) && !qualified.equals(methodModel.getPackageName() + "." + simple)
+                            && !qualified.equals("java.lang." + simple)) imports.add(qualified);
+                    continue;
+                }
+            }
+            String resolved = resolveImport(methodModel, simple);
+            if (resolved != null) imports.add(resolved);
+        }
+    }
+
+    private String resolveImport(MethodModel methodModel, String simpleName) {
+        if (simpleName == null || simpleName.isBlank() || isTypeVariableType(simpleName)) return null;
         for (String importName : methodModel.getImports()) {
-            if (importName.endsWith("." + simpleType)) {
+            if (importName.endsWith("." + simpleName)) {
                 return importName;
             }
         }
+        // 通配 import（java.util.concurrent.* 等）无法用 endsWith 解析简单名：
+        // 用插件 JVM 反射确认 JDK 包内确实存在该类型再展开为精确 import。
+        for (String importName : methodModel.getImports()) {
+            if (!importName.endsWith(".*")) continue;
+            String candidate = importName.substring(0, importName.length() - 1) + simpleName;
+            try {
+                Class.forName(candidate, false, getClass().getClassLoader());
+                return candidate;
+            } catch (ClassNotFoundException notInThisPackage) {
+                // 继续尝试下一个通配前缀。
+            } catch (Throwable reflectionFailure) {
+                if (reflectionFailure instanceof com.intellij.openapi.progress.ProcessCanceledException cancellation) throw cancellation;
+                return null;
+            }
+        }
         return null;
+    }
+
+    /** 提取类型文本中的全部大写开头简单名（分解泛型实参、数组与限定名）。 */
+    static List<String> simpleNamesIn(String type) {
+        List<String> names = new ArrayList<>();
+        if (type == null || type.isBlank()) return names;
+        for (String token : type.split("[<>,\\s\\[\\]?]+")) {
+            if (token.isBlank()) continue;
+            int dot = token.lastIndexOf('.');
+            String simple = dot >= 0 ? token.substring(dot + 1) : token;
+            if (!simple.isEmpty() && Character.isUpperCase(simple.charAt(0))) {
+                names.add(simple);
+            }
+        }
+        return names;
+    }
+
+    /**
+     * 泛型方法类型变量（T/E/K/V、A/B/C、T1/T2 等短全大写名）：不是可解析类型。
+     * 未 import 的 1-2 位大写"类名"在测试类里声明/new 本就编译失败，当作类型变量
+     * （值退字面量、声明退 var）严格优于按类名处理。
+     */
+    static boolean isTypeVariableType(String token) {
+        return token != null && token.matches("[A-Z]{1,2}[0-9]?");
+    }
+
+    /** 类型文本中是否含类型变量（裸 T 或泛型位 Class<T>）——声明侧需要退 var。 */
+    static boolean containsTypeVariable(String type) {
+        if (type == null || type.isBlank()) return false;
+        for (String token : type.split("[<>,\\s\\[\\]?]+")) {
+            int dot = token.lastIndexOf('.');
+            String simple = dot >= 0 ? token.substring(dot + 1) : token;
+            if (isTypeVariableType(simple)) return true;
+        }
+        return false;
+    }
+
+    /** 局部变量声明类型：含类型变量时用 var（T obj = ... 在测试类中无 T 声明必失败）。 */
+    static String declarationTypeFor(String type, String expression) {
+        if (containsTypeVariable(type) && !"null".equals(expression)) return "var";
+        return type;
     }
 
     /**
@@ -990,42 +1486,10 @@ public class JUnitMockitoTestGenerator {
                 || isPrivateMethod(methodModel);
     }
 
-    /** 查找源码直接返回其调用结果的依赖。 */
-    private DependencyModel directOptionalDependencyWithCall(MethodModel methodModel) {
-        String body = compact(methodModel.getMethodBodyText());
-        for (DependencyModel dependency : methodModel.getDependencies()) {
-            for (String call : dependency.getCallExpressions()) {
-                if (body.contains("return" + compact(dependency.getFieldName() + "." + call) + ";")) {
-                    return dependency;
-                }
-            }
-        }
-        return null;
-    }
-
-    private String directOptionalCallExpression(MethodModel methodModel, DependencyModel dependency) {
-        if (dependency == null) return null;
-        String body = compact(methodModel.getMethodBodyText());
-        for (String call : dependency.getCallExpressions()) {
-            if (body.contains("return" + compact(dependency.getFieldName() + "." + call) + ";")) {
-                return call;
-            }
-        }
-        return null;
-    }
-
-    private boolean isDirectOptionalDelegation(MethodModel methodModel) {
-        return isOptionalReturn(methodModel) && directOptionalDependencyWithCall(methodModel) != null;
-    }
-
-    private boolean isEvidenceBackedOptionalScenario(TestScenario scenario) {
+    static boolean isEvidenceBackedOptionalScenario(TestScenario scenario) {
         if (scenario == null || scenario.getExpectedAssertions() == null) return false;
         return scenario.getExpectedAssertions().contains("directly returned Optional is present")
                 || scenario.getExpectedAssertions().contains("returned value equals Optional.empty()");
-    }
-
-    private String compact(String text) {
-        return text == null ? "" : text.replaceAll("\\s+", "");
     }
 
     /**
@@ -1058,11 +1522,15 @@ public class JUnitMockitoTestGenerator {
         return null;
     }
 
-    private String compileSafeValueExpression(String type) {
-        String expression = dataGenerator.generateValueExpression(type);
+    private String compileSafeValueExpression(MethodModel methodModel, ParameterModel parameter) {
+        String type = parameter.getType();
+        String expression = dataGenerator.forParameter(methodModel, parameter).generateValueExpression(type);
         if (expression == null || expression.isBlank()) return "null";
+        // 数组字面量自包含且数组不可 mock，直接保留；其余 new 表达式按可解析性降级。
         if (expression.startsWith("new ")) {
-            return "mock(" + simpleType(type) + ".class)";
+            return simpleType(type).endsWith("[]")
+                    ? expression
+                    : (mockitoAvailable ? "mock(" + simpleType(type) + ".class)" : "null");
         }
         return expression;
     }
@@ -1075,19 +1543,70 @@ public class JUnitMockitoTestGenerator {
      * java.lang 的类型统一退回 null（任何引用类型都可编译），断言质量交给后续 LLM/人工阶段。
      */
     private String safeValueExpression(MethodModel methodModel, ParameterModel parameter, String expression) {
+        // Static analysis fills in placeholders before the actual module classpath is known.
+        String declared = parameter.getType();
+        if (declared != null && expression != null) {
+            String raw = declared.split("<", 2)[0].strip();
+            if (!mockitoAvailable && expression.equals("mock(" + raw + ".class)")) {
+                expression = dataGenerator.forParameter(methodModel, parameter).generateValidValueExpression(declared);
+            }
+            if (dataGenerator.hasInstantiabilityProbe() && expression.equals("new " + raw + "()")) {
+                if (raw.equals("Object") || raw.equals("java.lang.Object")) {
+                    return initialCastValue(methodModel, parameter, expression);
+                }
+                if (!isJavaLangType(simpleType(raw)) && !dataGenerator.canInstantiate(raw)) {
+                    return mockitoAvailable && !isUnmockableValueType(raw) ? "mock(" + raw + ".class)" : "null";
+                }
+            }
+        }
         if (expression == null || !expression.startsWith("new ")) {
             return expression;
         }
         String simple = simpleType(parameter.getType());
+        // 数组字面量自包含（无需 import/可解析类型），且数组类型 Mockito 不可 mock
+        // （mock(char[].class) 运行期抛 MockitoException）——必须原样保留，
+        // 否则数组参数退 null、被测方法首语句解引用即 NPE（commons-codec/jackson 实测）。
+        if (simple.endsWith("[]")) {
+            return expression;
+        }
         if (isJavaLangType(simple) || importForType(methodModel, simple) != null) {
             return expression;
         }
         // 静态分析已把嵌套类型改写为“外部类.嵌套类”限定名，限定名在测试类中可见，可用 mock。
         String type = parameter.getType();
-        if (type != null && type.contains(".") && !type.contains("<")) {
+        if (mockitoAvailable && type != null && type.contains(".") && !type.contains("<")) {
             return "mock(" + type.trim() + ".class)";
         }
         return "null";
+    }
+
+    /** For an unconditional first-statement cast, construct the verified concrete type instead of plain Object. */
+    private String initialCastValue(MethodModel method, ParameterModel parameter, String fallback) {
+        if (method.getMethodBodyText() == null) return fallback;
+        try {
+            var body = StaticJavaParser.parseBlock(method.getMethodBodyText());
+            if (body.getStatements().isEmpty() || !body.getStatement(0).isExpressionStmt()
+                    || !(body.getStatement(0).asExpressionStmt().getExpression() instanceof VariableDeclarationExpr declaration)
+                    || declaration.getVariables().size() != 1
+                    || !(declaration.getVariable(0).getInitializer().orElse(null) instanceof CastExpr cast)
+                    || !cast.getExpression().isNameExpr()
+                    || !cast.getExpression().asNameExpr().getNameAsString().equals(parameter.getName())
+                    || !cast.getType().isClassOrInterfaceType()) return fallback;
+            String type = cast.getType().asString();
+            if (type.contains("<") || containsTypeVariable(type)) return fallback;
+            String qualified = type;
+            if (!type.contains(".")) {
+                String imported = resolveImport(method, type);
+                if (imported != null) qualified = imported;
+                else if (method.getPackageName() != null && !method.getPackageName().isBlank())
+                    qualified = method.getPackageName() + "." + type;
+            }
+            boolean constructible = ownedTypeProbe == null
+                    ? dataGenerator.canInstantiate(qualified) : ownedTypeProbe.test(qualified);
+            return constructible ? "new " + qualified + "()" : fallback;
+        } catch (ParseProblemException unsupported) {
+            return fallback;
+        }
     }
 
     private boolean isJavaLangType(String simpleType) {
@@ -1112,7 +1631,7 @@ public class JUnitMockitoTestGenerator {
      * 提取 Java 类型的简单名称。
      * import 推断只需要简单类型名，泛型和包名前缀会在这里去掉。
      */
-    private String simpleType(String type) {
+    private static String simpleType(String type) {
         if (type == null || type.isBlank()) {
             return "";
         }

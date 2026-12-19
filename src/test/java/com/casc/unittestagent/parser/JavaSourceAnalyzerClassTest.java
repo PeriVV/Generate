@@ -2,12 +2,113 @@ package com.casc.unittestagent.parser;
 
 import com.casc.unittestagent.model.ClassModel;
 import com.casc.unittestagent.model.MethodModel;
+import com.casc.unittestagent.util.CodeFingerprint;
 import junit.framework.TestCase;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
 
 public class JavaSourceAnalyzerClassTest extends TestCase {
+    public void testBatchScanAndTargetAnalysisMatchClassScopeAndKeepMethodContext() {
+        String source = """
+                package sample;
+                import java.util.List;
+                class Billing {
+                    private int balance;
+                    void add(int delta) { balance += delta; }
+                    void setBalance(int n) { balance = n; }
+                    int read() { return balance; }
+                    int fee(List<String> codes, int[]... pairs) {
+                        if (codes == null) return -1;
+                        return adjust(pairs.length);
+                    }
+                    int compute() { return fee(List.of()); }
+                    private int adjust(int n) { return n + balance; }
+                    class Nested { int nested() { return 1; } }
+                }
+                """;
+        var analyzer = new JavaSourceAnalyzer();
+        var ids = new ArrayList<String>();
+        var skipped = new ArrayList<String>();
+        analyzer.scanTargets(source, ids::add, skipped::add, () -> {});
+        assertEquals(List.of("sample.Billing#add(int)", "sample.Billing#fee(List,int[][])",
+                "sample.Billing#compute()"), ids);
+        assertEquals(3, skipped.size());
+        var full = analyzer.analyzeClass(source, "Billing", 3);
+        assertEquals(ids, full.getMethods().stream().map(MethodModel::getMethodId).toList());
+        var target = analyzer.analyzeTargetMethod(source, ids.get(1));
+        assertEquals(CodeFingerprint.sha256(source), target.getAnalyzedSourceHash());
+        assertEquals(full.getMethods().get(1).getMethodBodyText(), target.getMethodBodyText());
+        assertEquals(full.getMethods().get(1).getNameColumn(), target.getNameColumn());
+        assertEquals("int[][]", target.getParameters().get(1).getType());
+        assertEquals(1, target.getBranches().size());
+        assertTrue(target.getCallContexts().stream().anyMatch(c -> c.getSourceCode().contains("n + balance")));
+        assertTrue(target.getDeclaredMethodNames().contains("adjust"));
+        assertEquals("compute", target.getUsages().get(0).getCallerMethodName());
+        assertEquals(List.of("java.util.List"), target.getImports());
+    }
+
+    public void testInternalCallContextNeverPicksAnOverloadByDeclarationOrder() {
+        String source = """
+                class Pricing {
+                    int price(int n) { return this.calc(n) + other(n); }
+                    int calc(int n) { return n * 3; }
+                    int calc() { return 42; }
+                    int other(int n) { return n; }
+                    int other(String key) { return -1; }
+                }
+                """;
+        var analyzer = new JavaSourceAnalyzer();
+        var contexts = analyzer.analyzeTargetMethod(source, "Pricing#price(int)").getCallContexts();
+        assertEquals(1, contexts.size());
+        assertTrue(contexts.get(0).getSourceCode().contains("n * 3"));
+        var ambiguous = analyzer.analyzeTargetMethod(source, "Pricing#other(String)");
+        assertEquals("LOW", ambiguous.getUsages().get(0).getConfidence());
+    }
+
+    public void testVarargsUsageIncludesEmptyArgumentsButNotSuperCalls() {
+        String source = "class Base { int calc(){ return 42; } } class Child extends Base { "
+                + "int calc(int... xs){ return 1; } int f(){ return super.calc() + this.calc() + calc(1, 2); } }";
+        var method = new JavaSourceAnalyzer().analyzeTargetMethod(source, "Child#calc(int[])");
+        assertEquals(List.of("this.calc()", "calc(1, 2)"),
+                method.getUsages().stream().map(usage -> usage.getCallExpression()).toList());
+    }
+
+    public void testThisInNestedDeclarationIsNotAnOuterDependencyButLambdaKeepsReceiver() {
+        String source = """
+                class Outer {
+                    Store data;
+                    void run() {
+                        class Local { Buffer data; void flush() { this.data.reset(); } }
+                        Runnable task = new Runnable() { Buffer data; public void run() { this.data.reset(); } };
+                        Runnable load = () -> this.data.load();
+                    }
+                }
+                """;
+        var target = new JavaSourceAnalyzer().analyzeTargetMethod(source, "Outer#run()");
+        assertEquals(List.of("load()"), target.getDependencies().get(0).getCallExpressions());
+        assertEquals(List.of("this.data.load()"), target.getCallContexts().stream().map(c -> c.getExpression()).toList());
+    }
+
+    public void testExactAnalysisRejectsStaleAndOutOfScopeDeclarations() {
+        String source = "package sample; interface API { default void run() {} } "
+                + "abstract class Base { void run() {} } class Real { int n; void run() {} "
+                + "private int hidden() {return 3;} int getN(){return n;} class Inner {void run(){}} }";
+        var analyzer = new JavaSourceAnalyzer();
+        for (String id : List.of("sample.API#run()", "sample.Base#run()", "sample.Real#hidden()",
+                "sample.Real#getN()", "sample.Inner#run()", "sample.Real#run(int)", "old.Real#run()")) {
+            try {
+                analyzer.analyzeTargetMethod(source, id);
+                fail("Unexpected target " + id);
+            } catch (IllegalStateException expected) {
+                assertTrue(expected.getMessage(), expected.getMessage().contains(id));
+            }
+        }
+        assertEquals("Real", analyzer.analyzeClass(source, "Real", 1).getClassName());
+    }
+
     public void testAnalyzesAllEligibleDeclaredMethodsAndExplainsSkippedMethods() {
         String source = """
                 package sample;

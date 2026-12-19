@@ -27,5 +27,10 @@ public class UnitMindSectionPanel extends JBPanel<UnitMindSectionPanel> {
         label.setBorder(JBUI.Borders.emptyBottom(6));
         add(label, BorderLayout.NORTH);
         add(content, BorderLayout.CENTER);
+        setAlignmentX(LEFT_ALIGNMENT);
+    }
+
+    @Override public java.awt.Dimension getMaximumSize() {
+        return new java.awt.Dimension(Integer.MAX_VALUE, getPreferredSize().height);
     }
 }

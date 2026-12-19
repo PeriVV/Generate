@@ -64,17 +64,37 @@ public final class ReflectiveAssertionNormalizer {
     static boolean isUnsafeAssertThrows(MethodCallExpr call) {
         if (call == null || !"assertThrows".equals(call.getNameAsString())
                 || call.getArguments().size() < 2) return false;
+        if (!com.casc.unittestagent.generator.TestCodeNormalizationPipeline.boundTo(call,
+                java.util.Set.of("org.junit.jupiter.api.Assertions", "org.junit.Assert"))) return false;
         Expression expected = unwrap(call.getArgument(0));
         if (!(expected instanceof ClassExpr)) return false;
         String expectedType = ((ClassExpr) expected).getType().asString();
         if (expectedType.endsWith("InvocationTargetException")) return false;
         Expression executable = unwrap(call.getArgument(1));
         boolean invokesReflectively = executable.findAll(MethodCallExpr.class).stream()
-                .anyMatch(candidate -> "invoke".equals(candidate.getNameAsString())
-                        && candidate.getScope().isPresent());
+                .anyMatch(ReflectiveAssertionNormalizer::isReflectiveInvocation);
         if (!invokesReflectively) return false;
         return executable.findAll(CatchClause.class).stream().noneMatch(catchClause ->
                 catchClause.getParameter().getType().asString().contains("InvocationTargetException"));
+    }
+
+    private static boolean isReflectiveInvocation(MethodCallExpr call) {
+        if (!"invoke".equals(call.getNameAsString()) || call.getScope().isEmpty() || !call.getScope().get().isNameExpr()) return false;
+        String name = call.getScope().get().asNameExpr().getNameAsString();
+        var unit = call.findCompilationUnit().orElseThrow();
+        var method = call.findAncestor(com.github.javaparser.ast.body.MethodDeclaration.class).orElse(null);
+        var types = new java.util.ArrayList<String>();
+        if (method != null) {
+            method.getParameters().stream().filter(p -> p.getNameAsString().equals(name)).forEach(p -> types.add(p.getTypeAsString()));
+            method.findAll(com.github.javaparser.ast.body.VariableDeclarator.class).stream()
+                    .filter(v -> v.getNameAsString().equals(name)).forEach(v -> types.add(v.getTypeAsString()));
+        }
+        if (types.isEmpty()) unit.findAll(com.github.javaparser.ast.body.FieldDeclaration.class).stream()
+                .flatMap(f -> f.getVariables().stream()).filter(v -> v.getNameAsString().equals(name)).forEach(v -> types.add(v.getTypeAsString()));
+        boolean imported = unit.getImports().stream().anyMatch(i -> !i.isStatic()
+                && (i.getNameAsString().equals("java.lang.reflect.Method") || i.isAsterisk() && i.getNameAsString().equals("java.lang.reflect")));
+        boolean shadowed = unit.findAll(com.github.javaparser.ast.body.TypeDeclaration.class).stream().anyMatch(t -> t.getNameAsString().equals("Method"));
+        return !types.isEmpty() && types.stream().allMatch(t -> t.equals("java.lang.reflect.Method") || t.equals("Method") && imported && !shadowed);
     }
 
     private static Expression unwrap(Expression expression) {

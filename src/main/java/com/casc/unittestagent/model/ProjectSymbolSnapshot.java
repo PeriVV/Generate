@@ -7,6 +7,11 @@ import java.util.List;
  * 被测方法在当前 IntelliJ 项目索引中的不可变语义快照。
  */
 public class ProjectSymbolSnapshot {
+    private List<String> resolvedCalls = new ArrayList<>();
+    public List<String> getResolvedCalls() { return resolvedCalls; }
+    private List<String> fixtureExamples = new ArrayList<>();
+    public List<String> getFixtureExamples() { return fixtureExamples == null ? List.of() : fixtureExamples; }
+    public void setFixtureExamples(List<String> values) { fixtureExamples = values == null ? new ArrayList<>() : new ArrayList<>(values); }
     private String moduleName = "";
     private String languageLevel = "";
     private String targetType = "";

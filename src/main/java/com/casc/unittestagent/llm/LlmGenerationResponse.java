@@ -11,6 +11,7 @@ import java.util.List;
 public class LlmGenerationResponse {
     private MockStrategy mockStrategy = new MockStrategy();
     private String testCode;
+    private List<String> additionalMethods;
     private List<String> warnings = new ArrayList<>();
     private String rawResponse;
     private String diagnosisRootCauseCategory = "";
@@ -37,6 +38,19 @@ public class LlmGenerationResponse {
 
     public void setTestCode(String testCode) {
         this.testCode = testCode;
+    }
+
+    /** An explicit empty array declines the current coverage target. */
+    public boolean hasAdditionalMethods() {
+        return additionalMethods != null;
+    }
+
+    public List<String> getAdditionalMethods() {
+        return additionalMethods == null ? List.of() : additionalMethods;
+    }
+
+    public void setAdditionalMethods(List<String> additionalMethods) {
+        this.additionalMethods = additionalMethods == null ? null : List.copyOf(additionalMethods);
     }
 
     public List<String> getWarnings() {

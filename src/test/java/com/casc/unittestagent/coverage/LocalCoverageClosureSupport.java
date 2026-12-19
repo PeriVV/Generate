@@ -51,6 +51,7 @@ final class LocalCoverageClosureSupport {
         method.setSourceStartLine(start);
         method.setSourceEndLine(end);
         method.setMethodBodyText(String.join("\n", java.util.Arrays.copyOfRange(lines, start - 1, end)));
+        method.setMethodName(com.github.javaparser.StaticJavaParser.parseMethodDeclaration(method.getMethodBodyText()).getNameAsString());
         return method;
     }
 
@@ -88,6 +89,8 @@ final class LocalCoverageClosureSupport {
         String javac = Path.of(System.getProperty("java.home"), "bin", isWindows() ? "javac.exe" : "javac").toString();
         List<String> command = new ArrayList<>();
         command.add(javac);
+        command.add("-encoding");
+        command.add("UTF-8");
         command.add("--release");
         command.add("17");
         command.add("-g");
@@ -100,9 +103,12 @@ final class LocalCoverageClosureSupport {
         command.add("-d");
         command.add(classes.toString());
         command.add(source.toString());
-        Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
-        String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-        assertEquals(output, 0, process.waitFor());
+        Path auxiliary = Files.createTempDirectory("unitmind-test-javac-");
+        try {
+            Process process = LongCommandLineLauncher.start(new ProcessBuilder(command).redirectErrorStream(true), auxiliary);
+            String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            assertEquals(output, 0, process.waitFor());
+        } finally { CompiledTestArtifact.deleteRecursively(auxiliary); }
     }
 
     /** 在沙箱上执行一次覆盖率闭环，返回带 JaCoCo 行/分支数据的执行结果。 */

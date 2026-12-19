@@ -21,6 +21,10 @@ public class DependencyModel {
     private List<String> callExpressions = new ArrayList<>();
     /** 依赖是否来自方法参数；接口型参数需要生成 @Mock 字段并直接参与方法调用。 */
     private boolean methodParameter;
+    /** final 字段已在声明处初始化，由被测对象持有，不能作为可替换注入依赖。 */
+    private boolean internallyOwned;
+    public boolean isInternallyOwned() { return internallyOwned; }
+    public void setInternallyOwned(boolean value) { internallyOwned = value; }
 
     /**
      * 读取依赖字段名，生成 @Mock 字段和 verify 调用时直接复用。

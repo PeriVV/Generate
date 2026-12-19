@@ -22,7 +22,8 @@ public class LlmResponseParser {
         if (rawText == null || rawText.isBlank()) {
             throw new LlmResponseFormatException("大模型返回了空内容。");
         }
-        JSONObject root = findJsonObject(rawText, "testCode");
+        JSONObject root = findJsonObject(rawText, "testCode", "additionalMethods");
+        rejectAdditionsOutsideCoverage(root);
 
         LlmGenerationResponse response = new LlmGenerationResponse();
         response.setRawResponse(rawText);
@@ -42,23 +43,39 @@ public class LlmResponseParser {
         return response;
     }
 
-    /**
-     * 覆盖率闭环的响应协议。运行修复可以只返回 methodPatches，
-     * 编译修复与覆盖探索仍返回完整 testCode。
-     */
     public LlmGenerationResponse parseCoverage(String rawText) {
+        return parseCoverage(rawText, true);
+    }
+
+    LlmGenerationResponse parseCoverage(String rawText, boolean allowAdditions) {
         if (rawText == null || rawText.isBlank()) {
             throw new LlmResponseFormatException("大模型返回了空内容。");
         }
-        JSONObject root = findJsonObject(rawText, null);
-        if (root == null || (!root.has("testCode") && !root.has("methodPatches")
+        JSONObject root = findJsonObject(rawText);
+        if (root == null || (!root.has("additionalMethods") && !root.has("testCode") && !root.has("methodPatches")
                 && !hasTerminalRuntimeDisposition(root))) {
-            throw new LlmResponseFormatException("覆盖率修复未返回 testCode 或 methodPatches。");
+            throw new LlmResponseFormatException("覆盖率响应缺少 additionalMethods、testCode、methodPatches 或终止诊断。");
         }
         LlmGenerationResponse response = new LlmGenerationResponse();
         response.setRawResponse(rawText);
-        response.setTestCode(root.optString("testCode", ""));
         response.setWarnings(warnings(root.optJSONArray("warnings")));
+        if (root.has("additionalMethods")) {
+            if (!allowAdditions || root.has("testCode") || root.has("methodPatches")
+                    || root.has("diagnosis") || root.has("edits") || root.has("repairScope")) {
+                throw new LlmResponseFormatException("additionalMethods 仅用于独立的覆盖探索响应。");
+            }
+            JSONArray methods = root.optJSONArray("additionalMethods");
+            if (methods == null) throw new LlmResponseFormatException("additionalMethods 必须是数组。");
+            var additions = new ArrayList<String>();
+            for (int index = 0; index < methods.length(); index++) {
+                if (!(methods.opt(index) instanceof String method) || method.isBlank())
+                    throw new LlmResponseFormatException("additionalMethods 每项必须是非空的 Java 方法声明字符串。");
+                additions.add(method);
+            }
+            response.setAdditionalMethods(additions);
+            return response;
+        }
+        response.setTestCode(root.optString("testCode", ""));
         response.setRepairScope(root.optString("repairScope", "METHOD_ONLY"));
         parseDiagnosis(root.optJSONObject("diagnosis"), response);
         response.setEdits(edits(root.optJSONArray("edits")));
@@ -79,7 +96,8 @@ public class LlmResponseParser {
         if (rawText == null || rawText.isBlank()) {
             throw new LlmResponseFormatException("大模型返回了空内容。");
         }
-        JSONObject root = findJsonObject(rawText, null);
+        JSONObject root = findJsonObject(rawText);
+        rejectAdditionsOutsideCoverage(root);
         if (root == null || (!root.has("testCode") && !hasTerminalRuntimeDisposition(root))) {
             throw new LlmResponseFormatException("整类运行修复未返回 testCode 或终止诊断。");
         }
@@ -107,7 +125,7 @@ public class LlmResponseParser {
         if (rawText == null || rawText.isBlank()) {
             throw new LlmResponseFormatException("源码缺陷归因返回了空内容。");
         }
-        JSONObject root = findJsonObject(rawText, null);
+        JSONObject root = findJsonObject(rawText);
         if (root == null) {
             throw new LlmResponseFormatException("源码缺陷归因未返回 JSON 对象。");
         }
@@ -295,14 +313,15 @@ public class LlmResponseParser {
         if (rawText == null || rawText.isBlank()) throw new LlmResponseFormatException("大模型返回了空内容。");
         JSONObject root = findJsonObject(rawText, "mockStrategies");
         if (root == null) throw new LlmResponseFormatException("大模型未返回可解析的 Mock 策略 JSON。");
+        JSONArray strategies = root.optJSONArray("mockStrategies");
+        if (strategies == null) throw new LlmResponseFormatException("大模型返回的 Mock 策略格式无效。");
 
         LlmGenerationResponse response = new LlmGenerationResponse();
         response.setRawResponse(rawText);
         response.setWarnings(warnings(root.optJSONArray("warnings")));
-        response.setMockStrategy(mockStrategy(root.optJSONArray("mockStrategies")));
-        if (response.getMockStrategy() == null
-                || response.getMockStrategy().getStrategyItems() == null
-                || response.getMockStrategy().getStrategyItems().isEmpty()) {
+        response.setMockStrategy(mockStrategy(strategies));
+        if (response.getMockStrategy().getStrategyItems().isEmpty()
+                && (strategies.length() != 0 || response.getWarnings().isEmpty())) {
             throw new LlmResponseFormatException("大模型未返回可展示的 Mock 策略。");
         }
         return response;
@@ -362,11 +381,17 @@ public class LlmResponseParser {
         return warnings;
     }
 
-    private JSONObject findJsonObject(String text, String requiredKey) {
+    private void rejectAdditionsOutsideCoverage(JSONObject root) {
+        if (root != null && root.has("additionalMethods"))
+            throw new LlmResponseFormatException("additionalMethods 仅用于独立的覆盖探索响应。");
+    }
+
+    private JSONObject findJsonObject(String text, String... acceptedKeys) {
         for (String candidate : balancedObjects(text)) {
             try {
                 JSONObject object = new JSONObject(candidate);
-                if (requiredKey == null || object.has(requiredKey)) return object;
+                if (acceptedKeys.length == 0) return object;
+                for (String key : acceptedKeys) if (object.has(key)) return object;
             } catch (Exception ignored) {
             }
         }

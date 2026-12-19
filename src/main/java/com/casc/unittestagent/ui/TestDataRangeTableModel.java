@@ -1,5 +1,6 @@
 package com.casc.unittestagent.ui;
 
+import com.casc.unittestagent.generator.RandomTestDataGenerator;
 import com.casc.unittestagent.model.TestDataRangeConfig;
 
 import javax.swing.table.AbstractTableModel;
@@ -224,13 +225,19 @@ public class TestDataRangeTableModel extends AbstractTableModel {
             }
 
             try {
-                double min = Double.parseDouble(config.getMinValue());
-                double max = Double.parseDouble(config.getMaxValue());
-                if (min > max) {
+                String type = config.getTypeName();
+                String min = config.getMinValue(), max = config.getMaxValue();
+                boolean reversed = config.isFloatingType()
+                        ? RandomTestDataGenerator.floatingBound(type, min)
+                            .compareTo(RandomTestDataGenerator.floatingBound(type, max)) > 0
+                        : integerBound(type, min) > integerBound(type, max);
+                if (reversed) {
                     errors.add(config.getTypeName() + " 的最小值不能大于最大值。");
                 }
             } catch (NumberFormatException ex) {
-                errors.add(config.getTypeName() + " 的最小值或最大值不是有效数字。");
+                errors.add(config.getTypeName() + (config.isFloatingType()
+                        ? " 的最小值和最大值必须是该类型可表示的有限数。"
+                        : " 的最小值和最大值必须是该类型范围内的整数。"));
             }
 
             if (config.isFloatingType()) {
@@ -241,6 +248,16 @@ public class TestDataRangeTableModel extends AbstractTableModel {
             }
         }
         return errors;
+    }
+
+    /** Comparing long endpoints as double loses the low bits near Long.MAX_VALUE. */
+    private long integerBound(String type, String value) {
+        return switch (type) {
+            case "byte", "Byte", "byte / Byte" -> Byte.parseByte(value);
+            case "short", "Short", "short / Short" -> Short.parseShort(value);
+            case "int", "Integer", "int / Integer" -> Integer.parseInt(value);
+            default -> Long.parseLong(value);
+        };
     }
 
     /**

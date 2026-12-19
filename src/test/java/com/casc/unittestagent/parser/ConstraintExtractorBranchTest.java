@@ -4,6 +4,27 @@ import com.casc.unittestagent.model.MethodModel;
 import junit.framework.TestCase;
 
 public class ConstraintExtractorBranchTest extends TestCase {
+    public void testDeferredAndNestedBodiesDoNotCreateOuterTestCases() {
+        MethodModel method = new JavaSourceAnalyzer().analyze("""
+                class Subject {
+                    int price(String label, int n) {
+                        java.util.function.IntSupplier later = () -> {
+                            if (n < 0) throw new IllegalArgumentException();
+                            if (label == null) return 0;
+                            return switch(n) { case 1 -> 1; default -> 2; };
+                        };
+                        class Local { int get() { if (n > 50) return 9; return 0; } }
+                        if (n <= 3) return 4;
+                        return 7;
+                    }
+                }
+                """, "price");
+        assertEquals(java.util.List.of("n <= 3"),
+                method.getBranches().stream().map(branch -> branch.getCondition()).toList());
+        assertEquals(1, method.getConstraints().size());
+        assertFalse(method.getParameters().get(0).isNullable());
+    }
+
     public void testCapturesOrdinaryIfAndNestedPathConstraint() {
         MethodModel method = new JavaSourceAnalyzer().analyze("""
                 class Subject {

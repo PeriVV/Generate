@@ -9,7 +9,25 @@ import java.util.List;
  * 它与同包内的模型、生成器或 UI 组件协作，但自身只保留当前层级需要承担的职责。
  */
 public class GenerationResult {
+    private TestQualityReport testQualityReport=TestQualityReport.empty();
+    public TestQualityReport getTestQualityReport(){return testQualityReport==null?TestQualityReport.empty():testQualityReport;}
+    public void setTestQualityReport(TestQualityReport value){testQualityReport=value==null?TestQualityReport.empty():value;}
+    private IncrementalGenerationReport incrementalReport = new IncrementalGenerationReport();
+    public IncrementalGenerationReport getIncrementalReport() { return incrementalReport == null ? new IncrementalGenerationReport() : incrementalReport; }
+    public void setIncrementalReport(IncrementalGenerationReport value) { incrementalReport = value == null ? new IncrementalGenerationReport() : value; }
+    private FixturePlan fixturePlan;
+    public FixturePlan getFixturePlan() { return fixturePlan; }
+    public void setFixturePlan(FixturePlan value) { fixturePlan = value; }
+    private WorkflowReport workflowReport = new WorkflowReport();
+    public WorkflowReport getWorkflowReport() { return workflowReport; }
+    public void setWorkflowReport(WorkflowReport value) { workflowReport = value == null ? new WorkflowReport() : value; }
     private GenerationScope generationScope = GenerationScope.METHOD;
+    private TestStrategySelection testStrategies = TestStrategySelection.defaults();
+    private String generationGuidance = "";
+    public String getGenerationGuidance() { return generationGuidance; }
+    public void setGenerationGuidance(String value) { generationGuidance = value == null ? "" : value; }
+    public TestStrategySelection getTestStrategies() { return testStrategies; }
+    public void setTestStrategies(TestStrategySelection value) { testStrategies = value == null ? TestStrategySelection.defaults() : value; }
     private List<String> classMethodSignatures = new ArrayList<>();
     private String sharedFixtureSummary;
     /** 源码分析得到的方法模型，是后续所有生成结果的基础上下文。 */
@@ -37,12 +55,31 @@ public class GenerationResult {
     /** 当前候选测试代码的项目编译验证结果。 */
     private ValidationResult validationResult = ValidationResult.status(ValidationStatus.NOT_RUN);
     private CoverageReport coverageReport = CoverageReport.status(CoverageStatus.NOT_RUN);
+    private FinalTestFileReport finalTestFileReport = new FinalTestFileReport();
+    public FinalTestFileReport getFinalTestFileReport() { return finalTestFileReport; }
+    public void setFinalTestFileReport(FinalTestFileReport value) {
+        finalTestFileReport = value == null ? new FinalTestFileReport() : value;
+    }
+    private RunnableTestSelectionReport runnableTestSelectionReport = new RunnableTestSelectionReport();
+    public RunnableTestSelectionReport getRunnableTestSelectionReport() { return runnableTestSelectionReport; }
+    public void setRunnableTestSelectionReport(RunnableTestSelectionReport value) {
+        runnableTestSelectionReport = value == null ? new RunnableTestSelectionReport() : value;
+    }
     /**
      * 本结果上已使用的“补充证据续修”次数。
      * 放在 GenerationResult 而非 CoverageReport：覆盖率闭环每次运行都会替换 report，
      * 计数放 report 上将随每次续修清零、上限永远无法触发。
      */
     private int evidenceResumeCount;
+    /** 独立于覆盖率的完整 JUnit 执行与分类修复报告。 */
+    private ClassJUnitRepairReport runtimeValidationReport =
+            ClassJUnitRepairReport.status(ClassJUnitStatus.NOT_RUN);
+
+    public ClassJUnitRepairReport getRuntimeValidationReport() { return runtimeValidationReport; }
+    public void setRuntimeValidationReport(ClassJUnitRepairReport value) {
+        runtimeValidationReport = value == null
+                ? ClassJUnitRepairReport.status(ClassJUnitStatus.NOT_RUN) : value;
+    }
 
     public GenerationScope getGenerationScope() { return generationScope; }
     public void setGenerationScope(GenerationScope generationScope) {

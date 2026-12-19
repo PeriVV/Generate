@@ -48,6 +48,17 @@ public class MockStrategyPlanner {
         if (methodModel == null) {
             return strategy;
         }
+        if (methodModel.getValidationRules() != null && scenarios != null && scenarios.stream().anyMatch(SpringValidationPlan::applies)) {
+            var rules = methodModel.getValidationRules();
+            String bean = methodModel.getParameters().get(0).getName();
+            String sink = methodModel.getParameters().get(1).getName();
+            strategy.setStrategyItems(new ArrayList<>(List.of(
+                    new MockStrategyItem(true, "校验输入", rules.beanType(), bean, bean, "localMock",
+                            "按当前场景准备读取到的属性，短路跳过的属性不打桩。"),
+                    new MockStrategyItem(true, "错误收集器", rules.errorsType(), "rejectValue", sink, "localMock",
+                            "按字段和错误码核对实际报告的错误，合法输入时检查没有错误。"))));
+            return strategy;
+        }
 
         List<String> mockFields = new ArrayList<>();
         List<String> verifyRules = new ArrayList<>();
@@ -55,10 +66,34 @@ public class MockStrategyPlanner {
         List<String> whenRules = new ArrayList<>();
         List<MockStrategyItem> strategyItems = new ArrayList<>();
         Set<String> itemKeys = new LinkedHashSet<>();
+        boolean emptyOptional = hasEmptyOptionalScenario(scenarios);
+        var delegation = emptyOptional ? DirectOptionalDelegation.find(methodModel).orElse(null) : null;
+        // @InjectMocks selects constructor arguments by assignability. A backup supplied by the caller
+        // must never become a candidate for a field, even when its declared type is a subtype.
+        boolean isolateArguments = !methodModel.isStaticMethod() && scenarios != null
+                && scenarios.stream().anyMatch(InteractionPlan::applies)
+                && methodModel.getDependencies().stream().anyMatch(d -> !d.isMethodParameter() && !d.isInternallyOwned());
 
         for (DependencyModel dependency : methodModel.getDependencies()) {
-            String fieldType = dependency.getFieldType();
+            String fieldType = MockCallSupport.fieldType(methodModel, dependency);
             String fieldName = dependency.getFieldName();
+            if (dependency.isInternallyOwned()) {
+                addItem(strategyItems, itemKeys, new MockStrategyItem(false, "字段内部状态", fieldType,
+                        "-", fieldName, "真实执行；通过公开 API 检查状态",
+                        "该字段是自行建立的内部状态，默认保留真实对象并通过公开入口准备和查询；不要另造同名 Mock 冒充状态。"));
+                continue;
+            }
+            if (MockCallSupport.inaccessible(methodModel, dependency)) {
+                addItem(strategyItems, itemKeys, new MockStrategyItem(false, "私有类型", fieldType, "-", fieldName,
+                        "通过公开入口准备", "私有成员类型不能在测试类中声明为 Mock。"));
+                continue;
+            }
+            if (JUnitMockitoTestGenerator.isUnmockableValueType(fieldType)
+                    || fieldType != null && fieldType.endsWith("[]")) {
+                addItem(strategyItems, itemKeys, new MockStrategyItem(false, "普通值", fieldType, "-", fieldName,
+                        "使用实际值", "此类型使用实际值。若参与构造，请根据业务检查生成的样例值。"));
+                continue;
+            }
             if (looksLikeDtoType(fieldType) || looksLikePathType(fieldType)) {
                 boolean localMock = dependency.isMethodParameter()
                         && dependency.getCallExpressions() != null
@@ -73,6 +108,11 @@ public class MockStrategyPlanner {
                         dtoRemark(fieldType)));
                 continue;
             }
+            if (isolateArguments && dependency.isMethodParameter()) {
+                addItem(strategyItems, itemKeys, new MockStrategyItem(true, "方法参数依赖", fieldType,
+                        fieldName, fieldName, "localMock", "在测试方法内创建，仅作为参数传入，避免被注入构造器。"));
+                continue;
+            }
             mockFields.add(fieldType + " " + fieldName);
             addItem(strategyItems, itemKeys, new MockStrategyItem(true,
                     dependency.isMethodParameter() ? "方法参数依赖" : "字段依赖",
@@ -81,11 +121,12 @@ public class MockStrategyPlanner {
                     fieldName,
                     "mock",
                     dependency.isMethodParameter() ? "框架或接口型方法参数，需要作为 Mock 传入。" : "普通字段依赖，可生成 @Mock。"));
+            if (!emptyOptional) continue;
             for (String callExpression : dependency.getCallExpressions()) {
                 // 发现调用只能证明协作者参与了实现，不能证明调用次数是业务契约，因此不自动生成 verify。
-                String returnType = dependencyCallReturnType(methodModel, dependency, callExpression);
+                if (delegation != null && (delegation.dependency() != dependency || !delegation.call().equals(callExpression))) continue;
                 if (looksLikeQuery(methodName(callExpression))
-                        && isOptionalType(returnType) && hasEmptyOptionalScenario(scenarios)) {
+                        && (delegation != null || isOptionalType(dependencyCallReturnType(methodModel, dependency, callExpression)))) {
                     whenRules.add("when(" + fieldName + "." + callExpression + ").thenReturn(Optional.empty())");
                 }
             }
@@ -345,19 +386,10 @@ public class MockStrategyPlanner {
                 continue;
             }
             String expression = compact(context.getExpression());
-            boolean sameExpression = expression.equals(expectedExpression);
-            boolean sameOwnerAndMethod = context.getOwner() != null
-                    && context.getOwner().startsWith(dependency.getFieldName() + ":")
-                    && methodName(callExpression).equals(context.getMethodName());
-            if (sameExpression || sameOwnerAndMethod) {
+            if (expression.equals(expectedExpression)
+                    || !dependency.isMethodParameter() && expression.equals("this." + expectedExpression)) {
                 return context.getReturnType();
             }
-        }
-
-        // 直接 return dependency.call(...) 时，Java 类型系统保证调用结果可赋给被测方法返回类型。
-        String body = compact(methodModel.getMethodBodyText());
-        if (body.contains("return" + expectedExpression + ";")) {
-            return methodModel.getReturnType();
         }
         return "";
     }

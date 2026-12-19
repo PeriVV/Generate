@@ -21,6 +21,7 @@ public class BranchModel {
     private String action;
     /** 异常分支抛出的异常类型，生成 assertThrows 时需要使用。 */
     private String exceptionType;
+    private boolean exceptionTypeResolved;
     /** 到达该分支前需要满足的前置安全条件，避免测试提前失败在更早的无关分支上。 */
     private List<String> preconditions = new ArrayList<>();
 
@@ -125,6 +126,17 @@ public class BranchModel {
      */
     public void setExceptionType(String exceptionType) {
         this.exceptionType = exceptionType;
+        this.exceptionTypeResolved = exceptionType != null && !exceptionType.isBlank();
+    }
+
+    /** 区分源码中明确构造的异常与旧版展示使用的 RuntimeException 兜底值。 */
+    public boolean isExceptionTypeResolved() {
+        return exceptionTypeResolved;
+    }
+
+    public void markExceptionTypeUnresolved() {
+        exceptionType = "RuntimeException";
+        exceptionTypeResolved = false;
     }
 
     public List<String> getPreconditions() {

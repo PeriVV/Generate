@@ -18,6 +18,15 @@ public class CoverageConfig {
     /** 每个生成结果允许的“补充证据并继续修复”次数，0 表示禁用证据续修。 */
     private int maxEvidenceResumes = 2;
 
+    /** A batch freezes its execution budgets and thresholds without changing the IDE settings. */
+    public CoverageConfig copy() {
+        var copy = new CoverageConfig();
+        copy.lineThreshold = lineThreshold; copy.branchThreshold = branchThreshold;
+        copy.maxRounds = maxRounds; copy.maxRepairRounds = maxRepairRounds;
+        copy.executionTimeoutSeconds = executionTimeoutSeconds; copy.strictOracleGate = strictOracleGate;
+        copy.maxEvidenceResumes = maxEvidenceResumes; return copy;
+    }
+
     public double getLineThreshold() { return lineThreshold; }
     public void setLineThreshold(double value) { lineThreshold = clamp(value); }
     public double getBranchThreshold() { return branchThreshold; }

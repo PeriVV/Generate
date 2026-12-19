@@ -29,7 +29,11 @@
         <ul>
             <li>右键当前 Java 方法，一键打开 UnitMind 右侧工具窗口。</li>
             <li>使用 JavaParser 进行本地静态分析，方法概要和参数约束阶段不调用大模型。</li>
-            <li>展示正常、异常、边界测试场景及缺失原因。</li>
+            <li>生成前选择等价类、边界值、分支覆盖、异常路径，展示场景依据及缺失原因。</li>
+            <li>选择 Java 文件或源码目录，以有界并发批量生成独立方法的测试草稿。</li>
+            <li>生成后执行完整 JUnit 并有界修复，完成一项即可审阅；稳定版本自动测量覆盖率，补测按需运行。</li>
+            <li>审阅页支持返回批量、保留草稿与历史恢复，并展示测试运行结果和具体覆盖缺口。</li>
+            <li>提供逐批生成试用模式，保留通过版本及失败候选，按类预览并验证交付文件。</li>
             <li>支持静态 Mock 策略和可选大模型 Mock 策略对比。</li>
             <li>生成、编辑并写入 JUnit 5 + Mockito 测试文件。</li>
         </ul>
@@ -40,6 +44,8 @@
     <depends>com.intellij.modules.platform</depends>
     <depends>com.intellij.modules.lang</depends>
     <depends>com.intellij.modules.java</depends>
+    <depends>com.intellij.modules.xml</depends>
+    <depends optional="true" config-file="unitmind-maven.xml">org.jetbrains.idea.maven</depends>
 
     <extensions defaultExtensionNs="com.intellij">
         <toolWindow
@@ -49,6 +55,13 @@
                 canCloseContents="false"/>
     </extensions>
     <actions>
+        <action id="UnitMind.GenerateBatchTests"
+                class="com.casc.unittestagent.action.GenerateBatchTestsAction"
+                text="UnitMind：批量生成并验证单元测试"
+                description="后台生成与 JUnit 验证，完成即可审阅，稳定版本自动测量覆盖率，按类预览交付">
+            <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
+            <add-to-group group-id="EditorPopupMenu" anchor="last"/>
+        </action>
         <action id="UnitTestAgent.GenerateUnitTestMvp"
                 class="com.casc.unittestagent.action.GenerateUnitTestMvpAction"
                 text="UnitMind：生成单元测试"

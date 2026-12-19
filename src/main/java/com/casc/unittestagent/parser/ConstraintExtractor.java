@@ -2,16 +2,24 @@ package com.casc.unittestagent.parser;
 
 import com.casc.unittestagent.model.BranchModel;
 import com.casc.unittestagent.model.ConstraintModel;
+import com.github.javaparser.ast.CompilationUnit;
+import com.github.javaparser.ast.Node;
+import com.github.javaparser.ast.body.BodyDeclaration;
+import com.github.javaparser.ast.body.ClassOrInterfaceDeclaration;
+import com.github.javaparser.ast.body.MethodDeclaration;
 import com.github.javaparser.ast.expr.BinaryExpr;
 import com.github.javaparser.ast.expr.Expression;
+import com.github.javaparser.ast.expr.LambdaExpr;
+import com.github.javaparser.ast.expr.MethodCallExpr;
+import com.github.javaparser.ast.expr.ObjectCreationExpr;
 import com.github.javaparser.ast.expr.SwitchExpr;
+import com.github.javaparser.ast.expr.UnaryExpr;
+import com.github.javaparser.ast.stmt.BlockStmt;
 import com.github.javaparser.ast.stmt.IfStmt;
 import com.github.javaparser.ast.stmt.Statement;
 import com.github.javaparser.ast.stmt.SwitchEntry;
 import com.github.javaparser.ast.stmt.SwitchStmt;
 import com.github.javaparser.ast.stmt.ThrowStmt;
-import com.github.javaparser.ast.body.MethodDeclaration;
-import com.github.javaparser.ast.Node;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -24,6 +32,15 @@ import java.util.Set;
  * 它与同包内的模型、生成器或 UI 组件协作，但自身只保留当前层级需要承担的职责。
  */
 public class ConstraintExtractor {
+    /** A lambda or a nested declaration has its own execution path. Constructor arguments still belong to the caller. */
+    static boolean inMethodExecution(Node node, MethodDeclaration method) {
+        for (Node current = node; current != null; current = current.getParentNode().orElse(null)) {
+            if (current == method) return true;
+            if (current instanceof LambdaExpr || current instanceof BodyDeclaration<?>) return false;
+        }
+        return false;
+    }
+
     /**
      * 从目标方法中提取参数约束。
      * 该方法只处理能关联到参数的二元表达式，避免把无关条件误导入测试数据规划。
@@ -42,10 +59,10 @@ public class ConstraintExtractor {
         Set<String> parameterNames = new HashSet<>();
         methodDeclaration.getParameters().forEach(parameter -> parameterNames.add(parameter.getNameAsString()));
 
-        for (IfStmt ifStmt : methodDeclaration.findAll(IfStmt.class)) {
+        for (IfStmt ifStmt : methodDeclaration.findAll(IfStmt.class, node -> inMethodExecution(node, methodDeclaration))) {
             boolean throwsInThen = firstDirectThrow(ifStmt.getThenStmt()) != null;
             String source = throwsInThen ? "if-throw" : "if";
-            for (BinaryExpr binaryExpr : ifStmt.getCondition().findAll(BinaryExpr.class)) {
+            for (BinaryExpr binaryExpr : ifStmt.getCondition().findAll(BinaryExpr.class, node -> inMethodExecution(node, methodDeclaration))) {
                 ConstraintModel constraint = fromBinaryExpr(binaryExpr, parameterNames, source, throwsInThen);
                 if (constraint != null) {
                     constraints.add(constraint);
@@ -71,7 +88,7 @@ public class ConstraintExtractor {
             return branches;
         }
 
-        for (IfStmt ifStmt : methodDeclaration.findAll(IfStmt.class)) {
+        for (IfStmt ifStmt : methodDeclaration.findAll(IfStmt.class, node -> inMethodExecution(node, methodDeclaration))) {
             ThrowStmt directThrow = firstDirectThrow(ifStmt.getThenStmt());
             BranchModel branch = new BranchModel();
             int startLine = ifStmt.getBegin().map(position -> position.line).orElse(-1);
@@ -82,29 +99,24 @@ public class ConstraintExtractor {
             branch.setCondition(ifStmt.getCondition().toString());
             branch.setSafeCondition(negate(ifStmt.getCondition()));
             if (directThrow != null) {
-                branch.setAction("throw");
-                branch.setExceptionType(extractExceptionType(directThrow));
-                List<String> preconditions = enclosingPreconditions(ifStmt);
-                preconditions.addAll(precedingThrowGuardSafeConditions(methodDeclaration, ifStmt));
-                branch.setPreconditions(preconditions);
+                recordThrow(branch, methodDeclaration, directThrow);
             } else if (hasDirectReturn(ifStmt.getThenStmt())) {
                 branch.setAction("return");
                 branch.setExceptionType("");
-                branch.setPreconditions(enclosingPreconditions(ifStmt));
             } else {
                 branch.setAction("conditional");
                 branch.setExceptionType("");
-                branch.setPreconditions(enclosingPreconditions(ifStmt));
             }
+            branch.setPreconditions(enclosingPreconditions(ifStmt));
             branches.add(branch);
         }
 
-        for (SwitchExpr switchExpr : methodDeclaration.findAll(SwitchExpr.class)) {
-            appendSwitchBranches(branches, switchExpr.getSelector().toString(), switchExpr.getEntries());
+        for (SwitchExpr switchExpr : methodDeclaration.findAll(SwitchExpr.class, node -> inMethodExecution(node, methodDeclaration))) {
+            appendSwitchBranches(branches, methodDeclaration, switchExpr.getSelector().toString(), switchExpr.getEntries());
         }
 
-        for (SwitchStmt switchStmt : methodDeclaration.findAll(SwitchStmt.class)) {
-            appendSwitchBranches(branches, switchStmt.getSelector().toString(), switchStmt.getEntries());
+        for (SwitchStmt switchStmt : methodDeclaration.findAll(SwitchStmt.class, node -> inMethodExecution(node, methodDeclaration))) {
+            appendSwitchBranches(branches, methodDeclaration, switchStmt.getSelector().toString(), switchStmt.getEntries());
         }
 
         return branches;
@@ -114,7 +126,7 @@ public class ConstraintExtractor {
      * 追加 switch 分支模型。
      * switch expression 的 case 和 default 是分支覆盖的重要路径，必须进入场景规划视图。
      */
-    private void appendSwitchBranches(List<BranchModel> branches, String selector, List<SwitchEntry> entries) {
+    private void appendSwitchBranches(List<BranchModel> branches, MethodDeclaration caller, String selector, List<SwitchEntry> entries) {
         for (SwitchEntry entry : entries) {
             BranchModel branch = new BranchModel();
             String condition = switchCondition(selector, entry);
@@ -130,20 +142,31 @@ public class ConstraintExtractor {
                 branch.setAction("return");
                 branch.setExceptionType("");
             } else {
-                branch.setAction("throw");
-                branch.setExceptionType(extractExceptionType(throwStmt));
+                recordThrow(branch, caller, throwStmt);
             }
             branches.add(branch);
         }
     }
 
-    /** 计算嵌套 if 带来的控制依赖；else 子树使用父条件的反向条件。 */
+    /** 包含父级分支的方向，以及进入当前语句前必须绕过的提前返回或异常。 */
     private List<String> enclosingPreconditions(IfStmt target) {
         List<String> result = new ArrayList<>();
         Node child = target;
         Node current = target.getParentNode().orElse(null);
         while (current != null) {
-            if (current instanceof IfStmt parent) {
+            if (current instanceof MethodDeclaration || current instanceof LambdaExpr) break;
+            if (current instanceof BlockStmt block) {
+                var earlier = new ArrayList<String>();
+                for (Statement previous : block.getStatements()) {
+                    if (previous == child) break;
+                    if (!previous.isIfStmt()) continue;
+                    IfStmt guard = previous.asIfStmt();
+                    boolean thenExits = hasDirectReturn(guard.getThenStmt()) || firstDirectThrow(guard.getThenStmt()) != null;
+                    boolean elseExits = guard.getElseStmt().map(stmt -> hasDirectReturn(stmt) || firstDirectThrow(stmt) != null).orElse(false);
+                    if (thenExits != elseExits) earlier.add(thenExits ? negate(guard.getCondition()) : guard.getCondition().toString());
+                }
+                result.addAll(0, earlier);
+            } else if (current instanceof IfStmt parent) {
                 Node nestedNode = child;
                 boolean inElse = parent.getElseStmt()
                     .map(node -> node == nestedNode || node.isAncestorOf(nestedNode))
@@ -154,30 +177,6 @@ public class ConstraintExtractor {
             current = current.getParentNode().orElse(null);
         }
         return result;
-    }
-
-    /**
-     * 收集目标 throw 分支之前的异常保护条件的安全反向条件。
-     * 这些条件用于生成目标异常路径时先绕过更早的无关异常分支。
-     */
-    private List<String> precedingThrowGuardSafeConditions(MethodDeclaration methodDeclaration, IfStmt targetIf) {
-        List<String> preconditions = new ArrayList<>();
-        if (targetIf.getBegin().isEmpty()) {
-            return preconditions;
-        }
-        int targetLine = targetIf.getBegin().get().line;
-        for (IfStmt ifStmt : methodDeclaration.findAll(IfStmt.class)) {
-            if (ifStmt == targetIf || ifStmt.getBegin().isEmpty()) {
-                continue;
-            }
-            if (ifStmt.getBegin().get().line >= targetLine) {
-                continue;
-            }
-            if (firstDirectThrow(ifStmt.getThenStmt()) != null) {
-                preconditions.add(negate(ifStmt.getCondition()));
-            }
-        }
-        return preconditions;
     }
 
     /**
@@ -232,6 +231,11 @@ public class ConstraintExtractor {
      * @return 取反后的条件表达式文本
      */
     public String negate(Expression expression) {
+        if (expression != null && expression.isEnclosedExpr()) return negate(expression.asEnclosedExpr().getInner());
+        if (expression != null && expression.isUnaryExpr()
+                && expression.asUnaryExpr().getOperator() == UnaryExpr.Operator.LOGICAL_COMPLEMENT) {
+            return expression.asUnaryExpr().getExpression().toString();
+        }
         if (expression != null && expression.isBinaryExpr()) {
             BinaryExpr binary = expression.asBinaryExpr();
             if (binary.getOperator() == BinaryExpr.Operator.AND) {
@@ -361,15 +365,93 @@ public class ConstraintExtractor {
         return null;
     }
 
-    /**
-     * 从 throw 语句中提取异常类型。
-     * 只识别直接 new 出来的异常；其他复杂写法使用 RuntimeException 兜底。
-     */
-    private String extractExceptionType(ThrowStmt throwStmt) {
-        if (throwStmt.getExpression().isObjectCreationExpr()) {
-            return throwStmt.getExpression().asObjectCreationExpr().getType().asString();
+    /** 兜底类型只供展示，否则准备数据时的 NullPointerException 也能通过 assertThrows。 */
+    private void recordThrow(BranchModel branch, MethodDeclaration caller, ThrowStmt statement) {
+        branch.setAction("throw");
+        Expression expression = unwrap(statement.getExpression());
+        String type = expression instanceof MethodCallExpr call ? factoryExceptionType(caller, call)
+                : expression instanceof ObjectCreationExpr created ? constructedExceptionType(caller, created) : null;
+        if (type == null) branch.markExceptionTypeUnresolved();
+        else branch.setExceptionType(type);
+    }
+
+    private String constructedExceptionType(MethodDeclaration caller, ObjectCreationExpr created) {
+        if (created.getAnonymousClassBody().isPresent() || created.getScope().isPresent()) return null;
+        String name = created.getType().getNameWithScope();
+        if (caller.getParentNode().orElse(null) instanceof ClassOrInterfaceDeclaration owner) {
+            for (var member : owner.getMembers()) {
+                if (!member.isClassOrInterfaceDeclaration()) continue;
+                var nested = member.asClassOrInterfaceDeclaration();
+                String reference = owner.getNameAsString() + "." + nested.getNameAsString();
+                if (name.equals(nested.getNameAsString()) || name.equals(reference)
+                        || nested.getFullyQualifiedName().filter(name::equals).isPresent())
+                    return nested.isPrivate() ? null : reference;
+            }
         }
-        return "RuntimeException";
+        if (caller.findAll(com.github.javaparser.ast.stmt.LocalClassDeclarationStmt.class).stream()
+                .anyMatch(c -> c.getClassDeclaration().getNameAsString().equals(name))) return null;
+        return name;
+    }
+
+    /** 只接受当前类内可唯一定位、直接返回异常实例的工厂。声明返回类型可能只是父类。 */
+    private String factoryExceptionType(MethodDeclaration caller, MethodCallExpr call) {
+        if (!(caller.getParentNode().orElse(null) instanceof ClassOrInterfaceDeclaration owner)
+                || !(owner.getParentNode().orElse(null) instanceof CompilationUnit unit)
+                || call.getScope().filter(scope -> !scope.isThisExpr() || scope.asThisExpr().getTypeName().isPresent()).isPresent()
+                || call.getTypeArguments().isPresent()) return null;
+        // 未解析的父类或接口可能引入更具体的重载。
+        if (!owner.getExtendedTypes().isEmpty() || owner.getImplementedTypes().stream()
+                .anyMatch(type -> !"java.io.Serializable".equals(type.getNameWithScope()))) return null;
+
+        MethodDeclaration factory = null;
+        int arity = call.getArguments().size();
+        for (var candidate : owner.getMethodsByName(call.getNameAsString())) {
+            int count = candidate.getParameters().size();
+            if (count > 0 && candidate.getParameter(count - 1).isVarArgs()) {
+                if (arity >= count - 1) return null;
+                continue;
+            }
+            if (count != arity) continue;
+            if (factory != null || !candidate.getTypeParameters().isEmpty()) return null;
+            factory = candidate;
+        }
+        if (factory == null || (caller.isStatic() && !factory.isStatic())) return null;
+        BlockStmt body = factory.getBody().orElse(null);
+        if (body == null || body.getStatements().size() != 1 || !body.getStatement(0).isReturnStmt()) return null;
+        var result = body.getStatement(0).asReturnStmt().getExpression().orElse(null);
+        if (!(unwrap(result) instanceof ObjectCreationExpr created)
+                || created.getAnonymousClassBody().isPresent() || created.getScope().isPresent()) return null;
+        return visibleFactoryType(unit, owner, created.getType().getNameWithScope());
+    }
+
+    /** 生成的测试位于同包的独立文件，不能直接引用工厂里的私有成员类。 */
+    private String visibleFactoryType(CompilationUnit unit, ClassOrInterfaceDeclaration owner, String name) {
+        for (var member : owner.getMembers()) {
+            if (!member.isClassOrInterfaceDeclaration()) continue;
+            var nested = member.asClassOrInterfaceDeclaration();
+            String reference = owner.getNameAsString() + "." + nested.getNameAsString();
+            if (name.equals(nested.getNameAsString()) || name.equals(reference)
+                    || nested.getFullyQualifiedName().filter(name::equals).isPresent()) {
+                return nested.isPrivate() ? null : reference;
+            }
+        }
+        if (unit.getTypes().stream().anyMatch(type -> name.equals(type.getNameAsString()))
+                || unit.getImports().stream().anyMatch(i -> !i.isStatic() && !i.isAsterisk()
+                        && i.getName().getIdentifier().equals(name))) return name;
+        String jdkType = name.contains(".") ? name : "java.lang." + name;
+        if (!jdkType.startsWith("java.")) return null;
+        try {
+            Class<?> type = Class.forName(jdkType, false, null);
+            return Throwable.class.isAssignableFrom(type) && java.lang.reflect.Modifier.isPublic(type.getModifiers())
+                    ? name : null;
+        } catch (ClassNotFoundException unknown) {
+            return null;
+        }
+    }
+
+    private Expression unwrap(Expression expression) {
+        while (expression != null && expression.isEnclosedExpr()) expression = expression.asEnclosedExpr().getInner();
+        return expression;
     }
 
     /**

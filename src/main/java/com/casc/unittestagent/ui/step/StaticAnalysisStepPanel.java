@@ -21,7 +21,6 @@ import javax.swing.JScrollPane;
 import javax.swing.ScrollPaneConstants;
 import javax.swing.table.DefaultTableModel;
 import java.awt.BorderLayout;
-import java.awt.GridLayout;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Matcher;
@@ -58,7 +57,7 @@ public class StaticAnalysisStepPanel extends JBPanel<StaticAnalysisStepPanel> {
                 add(new UnitMindErrorPanel("整类静态分析未通过", reason), BorderLayout.CENTER);
                 return;
             }
-            JBPanel<?> body = new JBPanel<>(new GridLayout(0, 1, 0, 8));
+            var body = com.casc.unittestagent.ui.component.UnitMindUi.verticalContent();
             body.add(new UnitMindSectionPanel("类信息", table(classInfoModel(classModel, sourcePath), sourcePath)));
             body.add(new UnitMindSectionPanel("方法范围", table(classMethodModel(classModel), null)));
             add(new JScrollPane(body), BorderLayout.CENTER);
@@ -69,7 +68,7 @@ public class StaticAnalysisStepPanel extends JBPanel<StaticAnalysisStepPanel> {
             add(pendingPanel(result, errorText, onAnalyze), BorderLayout.CENTER);
             return;
         }
-        JBPanel<?> body = new JBPanel<>(new GridLayout(0, 1, 0, 8));
+        var body = com.casc.unittestagent.ui.component.UnitMindUi.verticalContent();
         body.add(new UnitMindSectionPanel("方法信息", table(methodInfoModel(method, sourcePath), sourcePath)));
         body.add(new UnitMindSectionPanel("参数信息", table(parameterInfoModel(method), null)));
         body.add(new UnitMindSectionPanel("参数约束", table(constraintModel(method), null)));
@@ -261,7 +260,9 @@ public class StaticAnalysisStepPanel extends JBPanel<StaticAnalysisStepPanel> {
 
     private JScrollPane table(DefaultTableModel model, String tooltip) {
         JBTable table = new JBTable(model);
-        table.setRowHeight(26);
+        table.setRowHeight(JBUI.scale(26));
+        table.setPreferredScrollableViewportSize(new java.awt.Dimension(0, table.getRowHeight()
+                * Math.max(1, Math.min(6, model.getRowCount()))));
         table.setAutoResizeMode(JBTable.AUTO_RESIZE_ALL_COLUMNS);
         if (tooltip != null && !tooltip.isBlank()) {
             table.setToolTipText(tooltip);

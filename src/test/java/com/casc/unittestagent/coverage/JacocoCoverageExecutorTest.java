@@ -392,6 +392,16 @@ public class JacocoCoverageExecutorTest extends TestCase {
         assertTrue(summary.getDiagnostics().get(0).getMessage().contains("Caused by"));
     }
 
+    public void testTimeoutTakesPrecedenceOverEngineKeywordsInCapturedOutput() {
+        TestExecutionSummary summary = new TestExecutionSummary();
+        summary.setTimedOut(true);
+        summary.setOutput("Handling java.util.ServiceConfigurationError");
+        JacocoCoverageExecutor.ensureFailureDiagnostic(summary, "sample.SubjectTest");
+
+        assertFalse(JacocoCoverageExecutor.isExecutionEnvironmentFailure(summary));
+        assertEquals("java.util.concurrent.TimeoutException", summary.getDiagnostics().get(0).getExceptionType());
+    }
+
     public void testZeroDiscoveredTestsWithoutEngineFailureIsNotEnvironmentError() {
         TestExecutionSummary summary = new TestExecutionSummary();
         summary.setExitCode(2);

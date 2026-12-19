@@ -2,6 +2,8 @@ package com.casc.unittestagent.writer;
 
 import com.casc.unittestagent.model.GenerationScope;
 import com.github.javaparser.StaticJavaParser;
+import com.casc.unittestagent.util.JavaSourceParsing;
+import com.casc.unittestagent.util.GeneratedTestRegions;
 import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.ast.ImportDeclaration;
 import com.github.javaparser.ast.body.ClassOrInterfaceDeclaration;
@@ -15,21 +17,12 @@ import java.util.List;
 import java.util.Set;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
  * 合并已有测试类和本次生成的测试代码。
  * 该类避免追加时重复 package、import、Mock 字段和测试方法，保证多次为不同方法生成测试不会覆盖旧内容。
  */
 public class TestClassMerger {
-    /** 匹配 Java import 行，普通 import 和 static import 都会被保留。 */
-    private static final Pattern IMPORT_PATTERN = Pattern.compile("(?m)^import\\s+(?:static\\s+)?[^;]+;\\s*$");
-    /** 匹配 Mockito 字段块，覆盖 @Mock 和 @InjectMocks 两类字段。 */
-    private static final Pattern MOCK_FIELD_PATTERN = Pattern.compile("(?s)\\n?\\s+@(Mock|InjectMocks)\\s*\\n\\s+private\\s+([\\w.$<>?,\\s]+)\\s+(\\w+)\\s*;\\s*\\n?");
-    /** 匹配测试方法名，自动重名时只处理 @Test 方法。 */
-    private static final Pattern TEST_METHOD_PATTERN = Pattern.compile("(?m)(@Test\\s*\\n\\s*(?:[\\w<>?,\\s]+\\s+)?void\\s+)(\\w+)(\\s*\\()");
-
     /**
      * 合并已有测试类和新生成测试类。
      *
@@ -55,27 +48,141 @@ public class TestClassMerger {
         }
         MergeOptions effectiveOptions = options == null ? new MergeOptions() : options;
         String existing = normalizeNewlines(existingTestCode);
-        String generated = normalizeNewlines(generatedTestCode);
-
+        CompilationUnit generatedUnit = JavaSourceParsing.parse(normalizeNewlines(generatedTestCode));
+        CompilationUnit existingUnit = JavaSourceParsing.parse(existing);
+        var generatedClass = testType(generatedUnit, null);
+        var existingClass = testType(existingUnit, generatedClass.getNameAsString());
         String regionLabel = generationTarget == null ? "未知方法" : generationTarget.regionLabel();
         if (effectiveOptions.isReplaceExistingRegionForSameMethod()) {
-            existing = removeExistingRegion(existing, regionLabel);
+            String stripped = removeExistingRegion(existing, regionLabel, existingClass);
+            if (!existing.equals(stripped)) {
+                existing = stripped;
+                existingUnit = JavaSourceParsing.parse(existing);
+                existingClass = testType(existingUnit, generatedClass.getNameAsString());
+            }
+        }
+        validateImportConflicts(existingUnit, generatedUnit);
+        if (!existingUnit.getPackageDeclaration().map(p -> p.getNameAsString()).equals(
+                generatedUnit.getPackageDeclaration().map(p -> p.getNameAsString()))) {
+            throw new IllegalStateException("追加测试的包名与已有测试类不一致。");
         }
         if (generationTarget != null && generationTarget.getScope() == GenerationScope.CLASS) {
-            validateClassMergeConflicts(existing, generated);
-            existing = mergeClassAnnotations(existing, generated);
+            validateClassMergeConflicts(existingClass, generatedClass);
         }
+        String members = mergeMethodMembers(existingClass, generatedClass, effectiveOptions);
+        // Apply edits from the end of the file towards the imports, keeping the AST offsets valid.
+        String merged = insertIntoTestClass(existing, existingClass, buildRegion(regionLabel, List.of(), members));
+        merged = mergeClassAnnotations(merged, existingClass, generatedClass);
+        return effectiveOptions.isMergeImports() ? mergeImports(merged, existingUnit, generatedUnit) : merged;
+    }
 
-        List<String> generatedFieldBlocks = extractMockFieldBlocks(generated);
-        String generatedMembers = extractGeneratedMembers(generated, generatedFieldBlocks);
-        generatedMembers = renameConflictingTestMethods(existing, generatedMembers, effectiveOptions);
+    /** Extract only one generated region for class delivery, retaining the compilation-unit imports. */
+    public String regionCandidate(String code, GenerationTarget target) {
+        var unit = JavaSourceParsing.parse(code);
+        var type = testType(unit, null);
+        String nestedName = "Method_" + com.casc.unittestagent.util.CodeFingerprint.sha256(target.getKey()).substring(0, 16);
+        var nested = type.getMembers().stream().filter(m -> m.isClassOrInterfaceDeclaration()
+                && m.asClassOrInterfaceDeclaration().getNameAsString().equals(nestedName)).findFirst()
+                .orElseThrow(() -> new IllegalArgumentException("缺少方法交付区域：" + target.getKey())).clone();
+        type.getMembers().clear(); type.addMember(nested);
+        unit.getAllContainedComments().stream().filter(c -> c.isLineComment() &&
+                (c.getContent().strip().startsWith("region UnitMind generated tests for ") || c.getContent().strip().equals("endregion")))
+                .toList().forEach(com.github.javaparser.ast.comments.Comment::remove);
+        return unit.toString();
+    }
 
-        List<String> newFields = effectiveOptions.isMergeMockFields()
-                ? filterNewMockFields(existing, generatedFieldBlocks)
-                : generatedFieldBlocks;
-        String region = buildRegion(regionLabel, newFields, generatedMembers);
-        String merged = insertBeforeLastBrace(existing, region);
-        return effectiveOptions.isMergeImports() ? mergeImports(merged, existing, generated) : merged;
+    /** Shared fixtures are AST members, regardless of visibility, annotation layout or nested tests. */
+    private String mergeMethodMembers(ClassOrInterfaceDeclaration oldType, ClassOrInterfaceDeclaration newType,
+                                      MergeOptions options) {
+        var fields = fieldsByName(oldType);
+        var methods = new LinkedHashMap<String, MethodDeclaration>();
+        oldType.getMethods().forEach(m -> methods.put(methodSignature(m), m));
+        Set<String> names = new LinkedHashSet<>(); oldType.getMethods().forEach(m -> names.add(m.getNameAsString()));
+        // Reserve the entire candidate before choosing aliases: a later member may already use foo_2.
+        newType.getMethods().forEach(m -> names.add(m.getNameAsString()));
+        StringBuilder members = new StringBuilder();
+        for (var original : newType.getMembers()) {
+            var member = original.clone();
+            if (member.isFieldDeclaration()) {
+                var field = member.asFieldDeclaration();
+                var conflicts = field.getVariables().stream().map(v -> fields.get(v.getNameAsString()))
+                        .filter(java.util.Objects::nonNull).toList();
+                if (!conflicts.isEmpty()) {
+                    if (conflicts.size() == field.getVariables().size()
+                            && conflicts.stream().allMatch(f -> equivalent(f, field))) continue;
+                    throw new IllegalStateException("共享 fixture 字段冲突，不能安全追加：" + field.getVariables());
+                }
+            } else if (member.isMethodDeclaration()) {
+                var method = member.asMethodDeclaration(); var prior = methods.get(methodSignature(method));
+                if (prior != null) {
+                    if (equivalent(prior, method)) continue;
+                    if (!testMethod(prior) || !testMethod(method) || !options.isRenameDuplicatedTestMethods()) {
+                        throw new IllegalStateException("共享 fixture/helper 方法冲突，不能安全追加：" + methodSignature(method));
+                    }
+                    String originalName = method.getNameAsString();
+                    String name = uniqueName(originalName, names);
+                    preserveImplicitMethodSource(method, originalName);
+                    method.setName(name); names.add(name);
+                }
+                for (var priorMethod : oldType.getMethods()) {
+                    if (!java.util.Collections.disjoint(lifecycleRoles(priorMethod), lifecycleRoles(method))) {
+                        throw new IllegalStateException("JUnit 生命周期 fixture 冲突，不能安全叠加：" + method.getNameAsString());
+                    }
+                }
+            } else if (member.isTypeDeclaration()) {
+                var type = member.asTypeDeclaration();
+                var prior = oldType.getMembers().stream().filter(m -> m.isTypeDeclaration()
+                        && m.asTypeDeclaration().getNameAsString().equals(type.getNameAsString())).findFirst();
+                if (prior.isPresent()) {
+                    if (equivalent(prior.get(), member)) continue;
+                    throw new IllegalStateException("嵌套测试类冲突，不能安全追加：" + type.getNameAsString());
+                }
+            } else {
+                throw new IllegalStateException("追加包含构造函数或初始化块，请人工合并共享 fixture。");
+            }
+            members.append("\n").append(member).append("\n");
+        }
+        return members.toString();
+    }
+
+    private boolean equivalent(com.github.javaparser.ast.Node left, com.github.javaparser.ast.Node right) {
+        var a = left.clone(); var b = right.clone();
+        a.getAllContainedComments().forEach(com.github.javaparser.ast.comments.Comment::remove); a.removeComment();
+        b.getAllContainedComments().forEach(com.github.javaparser.ast.comments.Comment::remove); b.removeComment();
+        return a.equals(b);
+    }
+
+    /** JUnit resolves an empty @MethodSource against the test's name before it is renamed. */
+    private void preserveImplicitMethodSource(MethodDeclaration method, String originalName) {
+        for (var annotation : new ArrayList<>(method.getAnnotations())) {
+            if (!annotation.getName().getIdentifier().equals("MethodSource")) continue;
+            com.github.javaparser.ast.expr.Expression value = null;
+            if (annotation.isSingleMemberAnnotationExpr()) {
+                value = annotation.asSingleMemberAnnotationExpr().getMemberValue();
+            } else if (annotation.isNormalAnnotationExpr()) {
+                value = annotation.asNormalAnnotationExpr().getPairs().stream()
+                        .filter(pair -> pair.getNameAsString().equals("value"))
+                        .map(com.github.javaparser.ast.expr.MemberValuePair::getValue).findFirst().orElse(null);
+            }
+            if (value == null || value.isArrayInitializerExpr()
+                    && value.asArrayInitializerExpr().getValues().isEmpty()) {
+                annotation.replace(new com.github.javaparser.ast.expr.SingleMemberAnnotationExpr(
+                        annotation.getName().clone(), new com.github.javaparser.ast.expr.StringLiteralExpr(originalName)));
+            }
+        }
+    }
+
+    private boolean testMethod(MethodDeclaration method) {
+        return method.getAnnotations().stream().anyMatch(a -> Set.of("Test", "ParameterizedTest", "RepeatedTest",
+                "TestFactory", "TestTemplate").contains(a.getName().getIdentifier()));
+    }
+    private Set<String> lifecycleRoles(MethodDeclaration method) {
+        Set<String> result = new LinkedHashSet<>();
+        method.getAnnotations().forEach(a -> {
+            String name = a.getName().getIdentifier();
+            if (Set.of("BeforeEach", "AfterEach", "BeforeAll", "AfterAll").contains(name)) result.add(name);
+        });
+        return result;
     }
 
     /**
@@ -86,10 +193,24 @@ public class TestClassMerger {
      * @return 已存在对应区域时返回 true
      */
     public boolean hasRegionForMethod(String existingTestCode, String testedMethodName) {
+        return hasRegionForMethod(existingTestCode, testedMethodName, null);
+    }
+
+    boolean hasRegionForMethod(String existingTestCode, String testedMethodName, String className) {
         if (existingTestCode == null || testedMethodName == null || testedMethodName.isBlank()) {
             return false;
         }
-        return existingTestCode.contains("// region UnitMind generated tests for " + testedMethodName);
+        try {
+            var unit = JavaSourceParsing.parse(existingTestCode);
+            var regions = new GeneratedTestRegions(unit);
+            return unit.getTypes().stream()
+                    .filter(type -> type.isClassOrInterfaceDeclaration()
+                            && (className == null || className.equals(type.getNameAsString())))
+                    .anyMatch(type -> !regions.matching(type.asClassOrInterfaceDeclaration(), testedMethodName).isEmpty());
+        } catch (com.github.javaparser.ParseProblemException ex) {
+            // The write-mode chooser can still offer overwrite. Append parses the file strictly.
+            return false;
+        }
     }
 
     public boolean hasRegion(String existingTestCode, GenerationTarget target) {
@@ -97,15 +218,8 @@ public class TestClassMerger {
     }
 
     /** 类级 region 必须保护人工成员；对无法安全自动化解决的冲突显式阻止默认合并。 */
-    private void validateClassMergeConflicts(String existingCode, String generatedCode) {
+    private void validateClassMergeConflicts(ClassOrInterfaceDeclaration existingClass, ClassOrInterfaceDeclaration generatedClass) {
         try {
-            CompilationUnit existingUnit = StaticJavaParser.parse(existingCode);
-            CompilationUnit generatedUnit = StaticJavaParser.parse(generatedCode);
-            validateImportConflicts(existingUnit, generatedUnit);
-            ClassOrInterfaceDeclaration existingClass = existingUnit.findFirst(ClassOrInterfaceDeclaration.class)
-                    .orElseThrow(() -> new IllegalStateException("已有测试文件中未找到测试类。"));
-            ClassOrInterfaceDeclaration generatedClass = generatedUnit.findFirst(ClassOrInterfaceDeclaration.class)
-                    .orElseThrow(() -> new IllegalStateException("生成内容中未找到测试类。"));
             Map<String, FieldDeclaration> existingFields = fieldsByName(existingClass);
             for (FieldDeclaration generatedField : generatedClass.getFields()) {
                 generatedField.getVariables().forEach(variable -> {
@@ -134,38 +248,31 @@ public class TestClassMerger {
     }
 
     /** 类模式追加时，把 MockitoExtension 等类级 fixture 注解合并到人工测试类。 */
-    private String mergeClassAnnotations(String existingCode, String generatedCode) {
-        CompilationUnit existingUnit = StaticJavaParser.parse(existingCode);
-        CompilationUnit generatedUnit = StaticJavaParser.parse(generatedCode);
-        ClassOrInterfaceDeclaration existingClass = existingUnit.findFirst(ClassOrInterfaceDeclaration.class)
-                .orElseThrow(() -> new IllegalStateException("已有测试文件中未找到测试类。"));
-        ClassOrInterfaceDeclaration generatedClass = generatedUnit.findFirst(ClassOrInterfaceDeclaration.class)
-                .orElseThrow(() -> new IllegalStateException("生成内容中未找到测试类。"));
+    private String mergeClassAnnotations(String existingCode, ClassOrInterfaceDeclaration existingClass,
+                                         ClassOrInterfaceDeclaration generatedClass) {
         Set<String> existingAnnotations = new LinkedHashSet<>();
         existingClass.getAnnotations().forEach(annotation -> existingAnnotations.add(normalizeAnnotation(annotation.toString())));
         List<String> missing = new ArrayList<>();
         generatedClass.getAnnotations().forEach(annotation -> {
             if (!existingAnnotations.contains(normalizeAnnotation(annotation.toString()))) {
+                String name = annotation.getName().getIdentifier();
+                boolean conflict = existingClass.getAnnotations().stream()
+                        .anyMatch(a -> a.getName().getIdentifier().equals(name));
+                if (conflict && name.equals("DisplayName")) return; // Keep the human class title.
+                if (conflict && !Set.of("Tag", "ExtendWith").contains(name)) {
+                    throw new IllegalStateException("测试类 fixture 注解冲突，不能安全追加：" + name);
+                }
                 missing.add(annotation.toString());
             }
         });
         if (missing.isEmpty()) return existingCode;
 
-        String className = Pattern.quote(existingClass.getNameAsString());
-        Pattern declaration = Pattern.compile("(?m)^(\\s*)(?:(?:public|protected|private|abstract|static|final|sealed|non-sealed)\\s+)*class\\s+"
-                + className + "\\b");
-        Matcher matcher = declaration.matcher(existingCode);
-        if (!matcher.find()) {
-            throw new IllegalStateException("无法定位已有测试类声明，已阻止类级注解合并。");
-        }
-        String indent = matcher.group(1);
-        StringBuilder annotations = new StringBuilder();
-        for (String annotation : missing) annotations.append(indent).append(annotation).append('\n');
-        return existingCode.substring(0, matcher.start()) + annotations + existingCode.substring(matcher.start());
+        int offset = offset(existingCode, existingClass.getBegin().orElseThrow());
+        return existingCode.substring(0, offset) + String.join("\n", missing) + "\n" + existingCode.substring(offset);
     }
 
     private String normalizeAnnotation(String annotation) {
-        return annotation == null ? "" : annotation.replaceAll("\\s+", "");
+        return annotation == null ? "" : StaticJavaParser.parseAnnotation(annotation).toString();
     }
 
     private void validateImportConflicts(CompilationUnit existing, CompilationUnit generated) {
@@ -212,34 +319,33 @@ public class TestClassMerger {
      * 合并 import 并按普通 import、static import 分组排序。
      * 合并后重新写入 package 声明之后，避免追加时产生重复 import。
      */
-    private String mergeImports(String mergedCode, String existingCode, String generatedCode) {
+    private String mergeImports(String mergedCode, CompilationUnit existing, CompilationUnit generated) {
         Set<String> normalImports = new LinkedHashSet<>();
         Set<String> staticImports = new LinkedHashSet<>();
-        collectImports(existingCode, normalImports, staticImports);
-        collectImports(generatedCode, normalImports, staticImports);
+        collectImports(existing, normalImports, staticImports);
+        collectImports(generated, normalImports, staticImports);
 
-        String withoutImports = IMPORT_PATTERN.matcher(mergedCode).replaceAll("").replaceAll("(?m)\\n{3,}", "\n\n");
-        String importBlock = importBlock(normalImports, staticImports);
-        int packageEnd = withoutImports.indexOf(";\n");
-        if (withoutImports.startsWith("package ") && packageEnd >= 0) {
-            return withoutImports.substring(0, packageEnd + 2) + "\n" + importBlock + withoutImports.substring(packageEnd + 2).stripLeading();
+        var text = new StringBuilder(mergedCode);
+        var declarations = new ArrayList<>(existing.getImports());
+        java.util.Collections.reverse(declarations);
+        for (var declaration : declarations) {
+            text.delete(offset(mergedCode, declaration.getBegin().orElseThrow()), offset(mergedCode, declaration.getEnd().orElseThrow()) + 1);
         }
-        return importBlock + withoutImports.stripLeading();
+        String withoutImports = text.toString();
+        int insertion = existing.getPackageDeclaration().map(p -> offset(mergedCode, p.getEnd().orElseThrow()) + 1).orElse(0);
+        return withoutImports.substring(0, insertion) + "\n\n" + importBlock(normalImports, staticImports)
+                + withoutImports.substring(insertion).stripLeading();
     }
 
     /**
      * 收集源码中的 import 行。
      * static import 单独分组，保持 JUnit 和 Mockito 静态导入可读。
      */
-    private void collectImports(String code, Set<String> normalImports, Set<String> staticImports) {
-        Matcher matcher = IMPORT_PATTERN.matcher(code);
-        while (matcher.find()) {
-            String line = matcher.group().trim();
-            if (line.startsWith("import static ")) {
-                staticImports.add(line);
-            } else {
-                normalImports.add(line);
-            }
+    private void collectImports(CompilationUnit unit, Set<String> normalImports, Set<String> staticImports) {
+        for (var imported : unit.getImports()) {
+            String line = "import " + (imported.isStatic() ? "static " : "") + imported.getNameAsString()
+                    + (imported.isAsterisk() ? ".*" : "") + ";";
+            if (imported.isStatic()) staticImports.add(line); else normalImports.add(line);
         }
     }
 
@@ -266,107 +372,6 @@ public class TestClassMerger {
             builder.append("\n");
         }
         return builder.toString();
-    }
-
-    /**
-     * 提取新生成测试类中的 Mock 字段块。
-     * 字段块保留注解和声明，后续可以整体插入到 UnitMind region 内。
-     */
-    private List<String> extractMockFieldBlocks(String code) {
-        List<String> fields = new ArrayList<>();
-        String inner = classInner(code);
-        Matcher matcher = MOCK_FIELD_PATTERN.matcher(inner);
-        while (matcher.find()) {
-            fields.add(matcher.group().stripTrailing());
-        }
-        return fields;
-    }
-
-    /**
-     * 提取除 Mock 字段外的新生成成员。
-     * 包含 @Test 方法和必要 helper 方法，用于插入本次 UnitMind region。
-     */
-    private String extractGeneratedMembers(String generatedCode, List<String> generatedFieldBlocks) {
-        String inner = classInner(generatedCode);
-        for (String fieldBlock : generatedFieldBlocks) {
-            inner = inner.replace(fieldBlock, "");
-        }
-        return inner.stripTrailing();
-    }
-
-    /**
-     * 过滤已有测试类中已经存在的 Mock/InjectMocks 字段。
-     * 重复依据为“字段类型 + 字段名”，避免重复声明导致编译失败。
-     */
-    private List<String> filterNewMockFields(String existingCode, List<String> generatedFieldBlocks) {
-        List<String> result = new ArrayList<>();
-        Set<String> existingSignatures = fieldSignatures(existingCode);
-        for (String fieldBlock : generatedFieldBlocks) {
-            String signature = fieldSignature(fieldBlock);
-            if (signature != null && !existingSignatures.contains(signature)) {
-                result.add(fieldBlock);
-            }
-        }
-        return result;
-    }
-
-    /**
-     * 提取已有测试类字段签名。
-     * 签名使用“类型 + 字段名”，与需求中的去重规则保持一致。
-     */
-    private Set<String> fieldSignatures(String code) {
-        Set<String> signatures = new LinkedHashSet<>();
-        Matcher matcher = MOCK_FIELD_PATTERN.matcher(classInner(code));
-        while (matcher.find()) {
-            signatures.add(matcher.group(2).trim().replaceAll("\\s+", " ") + " " + matcher.group(3));
-        }
-        return signatures;
-    }
-
-    /**
-     * 提取字段块签名。
-     * 无法解析时返回 null，调用方会保守地保留该字段块。
-     */
-    private String fieldSignature(String fieldBlock) {
-        Matcher matcher = MOCK_FIELD_PATTERN.matcher("\n" + fieldBlock + "\n");
-        if (matcher.find()) {
-            return matcher.group(2).trim().replaceAll("\\s+", " ") + " " + matcher.group(3);
-        }
-        return null;
-    }
-
-    /**
-     * 对重复测试方法名追加递增后缀。
-     * 只处理 @Test 方法，helper 方法优先通过替换旧 region 避免重复。
-     */
-    private String renameConflictingTestMethods(String existingCode, String generatedMembers, MergeOptions options) {
-        if (!options.isRenameDuplicatedTestMethods()) {
-            return generatedMembers;
-        }
-        Set<String> existingNames = methodNames(existingCode);
-        Matcher matcher = TEST_METHOD_PATTERN.matcher(generatedMembers);
-        StringBuffer buffer = new StringBuffer();
-        while (matcher.find()) {
-            String originalName = matcher.group(2);
-            String uniqueName = uniqueName(originalName, existingNames);
-            existingNames.add(uniqueName);
-            matcher.appendReplacement(buffer, Matcher.quoteReplacement(matcher.group(1) + uniqueName + matcher.group(3)));
-        }
-        matcher.appendTail(buffer);
-        return buffer.toString();
-    }
-
-    /**
-     * 提取源码中的方法名。
-     * 用于判断测试方法是否与已有类成员重名。
-     */
-    private Set<String> methodNames(String code) {
-        Set<String> names = new LinkedHashSet<>();
-        Matcher matcher = Pattern.compile("(?m)\\b(?:void|[A-Z]\\w*(?:<[^>]+>)?)\\s+(\\w+)\\s*\\(").matcher(code);
-        while (matcher.find()) {
-            names.add(matcher.group(1));
-        }
-        return names;
     }
 
     /**
@@ -405,34 +410,54 @@ public class TestClassMerger {
      * 删除同一被测方法的旧 UnitMind region。
      * 用户选择替换时使用该逻辑，避免同一方法多次生成造成测试类膨胀。
      */
-    private String removeExistingRegion(String code, String testedMethodName) {
-        String regionStart = Pattern.quote("    // region UnitMind generated tests for " + testedMethodName);
-        return code.replaceAll("(?s)\\n?" + regionStart + ".*?\\n\\s{4}// endregion\\n?", "\n");
+    private String removeExistingRegion(String code, String testedMethodName, ClassOrInterfaceDeclaration owner) {
+        var regions = new GeneratedTestRegions(owner.findCompilationUnit().orElseThrow()).matching(owner, testedMethodName);
+        if (regions.isEmpty()) return code;
+        String[] lines = code.split("\n", -1); int[] starts = new int[lines.length];
+        for (int i = 1; i < lines.length; i++) starts[i] = starts[i - 1] + lines[i - 1].length() + 1;
+        var ranges = new ArrayList<int[]>();
+        int previousEnd = -1;
+        for (var region : regions) {
+            region.requireClosing();
+            int first = region.opening().begin.line - 1;
+            int last = region.closing().end.line - 1;
+            if (first <= previousEnd) continue; // A same-label nested region is removed with its parent.
+            if (!lines[first].substring(0, region.opening().begin.column - 1).isBlank()
+                    || !lines[last].substring(0, region.closing().begin.column - 1).isBlank()) {
+                throw new IllegalStateException("生成区域标记与其他代码位于同一行，已阻止自动替换。");
+            }
+            ranges.add(new int[]{starts[first], last + 1 < starts.length ? starts[last + 1] : code.length()});
+            previousEnd = last;
+        }
+        var result = new StringBuilder(code);
+        for (int i = ranges.size() - 1; i >= 0; i--) result.delete(ranges.get(i)[0], ranges.get(i)[1]);
+        return result.toString();
     }
 
     /**
      * 插入到测试类最后一个右花括号之前。
      * 追加内容必须位于类体内部，而不是简单拼到文件末尾。
      */
-    private String insertBeforeLastBrace(String existingCode, String region) {
-        int index = existingCode.lastIndexOf('}');
-        if (index < 0) {
-            return existingCode + "\n" + region;
-        }
-        return existingCode.substring(0, index).stripTrailing() + "\n" + region + existingCode.substring(index);
+    private String insertIntoTestClass(String existingCode, ClassOrInterfaceDeclaration type, String region) {
+        int end = offset(existingCode, type.getEnd().orElseThrow());
+        return existingCode.substring(0, end).stripTrailing() + "\n" + region + existingCode.substring(end);
     }
 
-    /**
-     * 提取测试类类体内部文本。
-     * 生成器输出单个测试类，因此取第一个左花括号和最后一个右花括号之间的内容即可。
-     */
-    private String classInner(String code) {
-        int start = code.indexOf('{');
-        int end = code.lastIndexOf('}');
-        if (start < 0 || end <= start) {
-            return "";
-        }
-        return code.substring(start + 1, end);
+    private int offset(String code, com.github.javaparser.Position position) {
+        int offset = 0;
+        for (int line = 1; line < position.line; line++) offset = code.indexOf('\n', offset) + 1;
+        return offset + position.column - 1;
+    }
+
+    private ClassOrInterfaceDeclaration testType(CompilationUnit unit, String preferredName) {
+        var types = unit.getTypes().stream().filter(t -> t.isClassOrInterfaceDeclaration())
+                .map(t -> t.asClassOrInterfaceDeclaration()).toList();
+        if (preferredName != null) return types.stream().filter(t -> t.getNameAsString().equals(preferredName))
+                .findFirst().orElseThrow(() -> new IllegalStateException("追加测试的类名与已有测试类不一致。"));
+        if (types.size() == 1) return types.get(0);
+        var candidates = types.stream().filter(t -> t.isPublic() || t.findAll(MethodDeclaration.class).stream().anyMatch(this::testMethod)).toList();
+        if (candidates.size() != 1) throw new IllegalStateException("无法唯一确定顶层测试类，已阻止自动合并。");
+        return candidates.get(0);
     }
 
     /**

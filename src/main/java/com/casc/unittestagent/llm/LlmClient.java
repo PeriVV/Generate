@@ -9,6 +9,10 @@ import com.casc.unittestagent.model.SourceBugAnalysis;
  * 它与同包内的模型、生成器或 UI 组件协作，但自身只保留当前层级需要承担的职责。
  */
 public interface LlmClient {
+    /** One read-only interpretation for a workflow that requires human review. */
+    default FailureReviewExplanation explainFailure(FailureReviewRequest request) throws Exception {
+        throw new UnsupportedOperationException("当前模型客户端不支持报错解读。");
+    }
     /**
      * 执行一次单元测试生成请求。
      *

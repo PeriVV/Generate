@@ -13,6 +13,12 @@ public class ClassJUnitRepairAttempt {
     private ValidationResult compileResult = ValidationResult.status(ValidationStatus.NOT_RUN);
     private TestExecutionSummary execution = new TestExecutionSummary();
     private boolean accepted;
+    private boolean diagnosticOnly;
+    private String candidateCode = "";
+    public boolean isDiagnosticOnly() { return diagnosticOnly; }
+    public void setDiagnosticOnly(boolean value) { diagnosticOnly = value; }
+    public String getCandidateCode() { return candidateCode; }
+    public void setCandidateCode(String value) { candidateCode = value == null ? "" : value; }
     private String rejectionReason = "";
     private String diagnosis = "";
     /** 本轮独立仲裁的失败测试；不包含同次回归中的其他失败。 */

@@ -29,7 +29,12 @@ public class FailureCategoryCoverageGuardTest extends TestCase {
             "src/main/java/com/casc/unittestagent/coverage/TestSandboxCompiler.java",
             "src/main/java/com/casc/unittestagent/coverage/ProjectTestEnvironment.java",
             "src/main/java/com/casc/unittestagent/validation/ProjectCompileVerifier.java",
-            "src/main/java/com/casc/unittestagent/service/UnitTestGenerationService.java");
+            "src/main/java/com/casc/unittestagent/service/UnitTestGenerationService.java",
+            "src/main/java/com/casc/unittestagent/service/CompileRepairService.java",
+            "src/main/java/com/casc/unittestagent/service/RuntimeValidationService.java",
+            "src/main/java/com/casc/unittestagent/service/CoverageLoopService.java",
+            "src/main/java/com/casc/unittestagent/service/GenerationRepairPolicy.java",
+            "src/main/java/com/casc/unittestagent/service/GenerationSupport.java");
 
     public void testEveryProducedDiagnosticCodeIsRegisteredInFailureCategory() throws Exception {
         StringBuilder unregistered = new StringBuilder();

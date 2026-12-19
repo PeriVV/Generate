@@ -4,6 +4,67 @@ import com.casc.unittestagent.model.SourceBugAnalysis;
 import junit.framework.TestCase;
 
 public class LlmResponseParserTest extends TestCase {
+    public void testCoverageAdditionsPreserveMemberOrderAndDistinguishEmptyFromLegacy() {
+        var parser = new LlmResponseParser();
+        var methods = java.util.List.of("@Test void coversZero() { assertEquals(0, zero()); }",
+                "private int zero() { return 0; }");
+        String raw = new org.json.JSONObject().put("additionalMethods", new org.json.JSONArray(methods)).toString();
+        var additions = parser.parseCoverage(raw, true);
+        assertTrue(additions.hasAdditionalMethods());
+        assertEquals(methods, additions.getAdditionalMethods());
+        assertTrue(additions.getTestCode() == null || additions.getTestCode().isBlank());
+
+        var empty = parser.parseCoverage("{\"additionalMethods\":[]}", true);
+        assertTrue(empty.hasAdditionalMethods());
+        assertTrue(empty.getAdditionalMethods().isEmpty());
+
+        String code = "class SubjectTest { @Test void legacy() {} }";
+        var legacy = parser.parseCoverage(new org.json.JSONObject().put("testCode", code).toString(), true);
+        assertFalse(legacy.hasAdditionalMethods());
+        assertEquals(code, legacy.getTestCode());
+    }
+
+    public void testCoverageAdditionsRejectMixedInvalidAndRepairPayloads() {
+        var parser = new LlmResponseParser();
+        for (String invalid : java.util.List.of(
+                "{\"additionalMethods\":[],\"testCode\":\"class T {}\"}",
+                "{\"additionalMethods\":[],\"methodPatches\":[]}",
+                "{\"additionalMethods\":[],\"diagnosis\":{}}",
+                "{\"additionalMethods\":\"@Test void t() {}\"}",
+                "{\"additionalMethods\":[null]}",
+                "{\"additionalMethods\":[\"  \"]}")) {
+            try {
+                parser.parseCoverage(invalid, true);
+                fail("Accepted invalid coverage response: " + invalid);
+            } catch (LlmResponseFormatException expected) {
+                assertTrue(expected.getMessage(), expected.getMessage().contains("additionalMethods"));
+            }
+        }
+        try {
+            parser.parseCoverage("{\"additionalMethods\":[]}", false);
+            fail("Repair requests cannot append test methods");
+        } catch (LlmResponseFormatException expected) {
+            assertTrue(expected.getMessage(), expected.getMessage().contains("additionalMethods"));
+        }
+    }
+
+    public void testGenerationAndClassRepairRejectAdditionalMethodsWithOrWithoutFullClass() {
+        var parser = new LlmResponseParser();
+        for (var parse : java.util.List.<java.util.function.Function<String, LlmGenerationResponse>>of(
+                parser::parse, parser::parseClassRepair)) {
+            for (String raw : java.util.List.of(
+                    "{\"additionalMethods\":[\"@Test void t() { class Local {} }\"]}",
+                    "{\"additionalMethods\":[],\"testCode\":\"class SubjectTest {}\"}")) {
+                try {
+                    parse.apply(raw);
+                    fail("Unexpected additionalMethods response accepted: " + raw);
+                } catch (LlmResponseFormatException expected) {
+                    assertTrue(expected.getMessage(), expected.getMessage().contains("additionalMethods"));
+                }
+            }
+        }
+    }
+
     public void testParsesJsonFenceWithUppercaseLanguageAndSurroundingText() {
         String raw = """
                 已按要求补充测试：

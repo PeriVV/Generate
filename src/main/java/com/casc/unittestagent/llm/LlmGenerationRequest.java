@@ -20,6 +20,29 @@ import java.util.List;
  * 发送给大模型的单元测试生成上下文。
  */
 public class LlmGenerationRequest {
+    private List<String> fixturePreparationFacts = List.of();
+    private List<String> behaviorObservationFacts = List.of();
+    public List<String> getBehaviorObservationFacts() { return behaviorObservationFacts; }
+    public void setBehaviorObservationFacts(List<String> values) { behaviorObservationFacts = List.copyOf(values); }
+    private List<String> sharedFixtureRepairEvidence = List.of();
+    public List<String> getFixturePreparationFacts() { return fixturePreparationFacts; }
+    public void setFixturePreparationFacts(List<String> values) { fixturePreparationFacts = List.copyOf(values); }
+    public List<String> getSharedFixtureRepairEvidence() { return sharedFixtureRepairEvidence; }
+    public void setSharedFixtureRepairEvidence(List<String> values) { sharedFixtureRepairEvidence = List.copyOf(values); }
+    private com.casc.unittestagent.model.FixturePlan fixturePlan;
+    public com.casc.unittestagent.model.FixturePlan getFixturePlan() { return fixturePlan; }
+    public void setFixturePlan(com.casc.unittestagent.model.FixturePlan value) { fixturePlan = value; }
+    private String generationGuidance = "";
+    public String getGenerationGuidance() { return generationGuidance; }
+    public void setGenerationGuidance(String value) { generationGuidance = value == null ? "" : value; }
+    private com.casc.unittestagent.model.TestStrategySelection testStrategies = com.casc.unittestagent.model.TestStrategySelection.defaults();
+    public com.casc.unittestagent.model.TestStrategySelection getTestStrategies() { return testStrategies; }
+    public void setTestStrategies(com.casc.unittestagent.model.TestStrategySelection value) {
+        testStrategies = value == null ? com.casc.unittestagent.model.TestStrategySelection.defaults() : value;
+    }
+    private java.util.List<com.casc.unittestagent.model.SpringPropertyBinding> springPropertyBindings = java.util.List.of();
+    public java.util.List<com.casc.unittestagent.model.SpringPropertyBinding> getSpringPropertyBindings() { return springPropertyBindings; }
+    public void setSpringPropertyBindings(java.util.List<com.casc.unittestagent.model.SpringPropertyBinding> value) { springPropertyBindings = java.util.List.copyOf(value); }
     private GenerationScope generationScope = GenerationScope.METHOD;
     private String methodId;
     private List<String> classMethodSignatures = new ArrayList<>();
@@ -52,6 +75,7 @@ public class LlmGenerationRequest {
     private int repairAttempt;
     private String existingTestCodeSummary;
     private String userInstruction;
+    private String mockRequirements = "";
     private String testFramework = "JUnit5";
     private String mockFramework = "Mockito";
     private boolean mockitoStaticMockingSupported;
@@ -66,6 +90,27 @@ public class LlmGenerationRequest {
     private List<String> passedTestIds = new ArrayList<>();
     /** 上一轮模型修改为何未进入下一候选，用于防止确定性重复。 */
     private String previousAttemptSummary = "";
+    /** Deterministic source/AST proof permits only specified Arrange edits, never Oracle changes. */
+    private List<String> sourceBackedArrangeEvidence = List.of();
+    private List<String> sourceBackedArrangeHelpers = List.of();
+    private List<String> verifiedInputContracts = List.of();
+
+    public String getMockRequirements() { return mockRequirements; }
+    public void setMockRequirements(String value) { mockRequirements = value == null ? "" : value; }
+
+    public List<String> getVerifiedInputContracts() { return verifiedInputContracts; }
+    public void setVerifiedInputContracts(List<String> value) {
+        verifiedInputContracts = value == null ? List.of() : List.copyOf(value);
+    }
+
+    public List<String> getSourceBackedArrangeEvidence() { return sourceBackedArrangeEvidence; }
+    public void setSourceBackedArrangeEvidence(List<String> value) {
+        sourceBackedArrangeEvidence = value == null ? List.of() : List.copyOf(value);
+    }
+    public List<String> getSourceBackedArrangeHelpers() { return sourceBackedArrangeHelpers; }
+    public void setSourceBackedArrangeHelpers(List<String> value) {
+        sourceBackedArrangeHelpers = value == null ? List.of() : List.copyOf(value);
+    }
 
     public GenerationScope getGenerationScope() { return generationScope; }
     public void setGenerationScope(GenerationScope generationScope) {

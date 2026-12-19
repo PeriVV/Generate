@@ -1,5 +1,6 @@
 package com.casc.unittestagent.service;
 
+import com.casc.unittestagent.model.CoverageGap;
 import com.casc.unittestagent.model.CoverageMetric;
 import com.casc.unittestagent.model.CoverageSnapshot;
 import com.casc.unittestagent.model.TestExecutionSummary;
@@ -42,6 +43,39 @@ public class CoverageCandidatePolicyTest extends TestCase {
                 new IOException("LLM request failed: 400 Bad Request")));
     }
 
+    public void testGainingCoverageCannotRemoveAnExistingJUnitInvocation() {
+        var initial = UnitTestGenerationService.chooseCoverageCandidate(null, "initial", passing(5, 5), List.of());
+        var changed = passing(8, 2);
+        changed.getExecution().setTestCases(List.of(new com.casc.unittestagent.model.TestCaseExecution("T#other()", true, false)));
+        assertSame(initial, UnitTestGenerationService.chooseCoverageCandidate(initial, "changed", changed, List.of()));
+    }
+
+    public void testNetGainCannotHideNewMissesOnAnotherLineOrBranch() {
+        var baseline = passing(8, 2);
+        baseline.setBranch(new CoverageMetric(3, 3));
+        var initial = UnitTestGenerationService.chooseCoverageCandidate(null, "initial", baseline,
+                List.of(gap(CoverageGap.Kind.LINE, 7, 1), gap(CoverageGap.Kind.LINE, 9, 1),
+                        gap(CoverageGap.Kind.BRANCH, 7, 2), gap(CoverageGap.Kind.BRANCH, 12, 1)));
+        var gain = passing(9, 1);
+        gain.setBranch(new CoverageMetric(4, 2));
+        assertSame(initial, UnitTestGenerationService.chooseCoverageCandidate(initial, "lost line", gain,
+                List.of(gap(CoverageGap.Kind.LINE, 12, 1), gap(CoverageGap.Kind.BRANCH, 12, 1),
+                        gap(CoverageGap.Kind.BRANCH, 7, 1))));
+        assertSame(initial, UnitTestGenerationService.chooseCoverageCandidate(initial, "lost branch", gain,
+                List.of(gap(CoverageGap.Kind.LINE, 9, 1), gap(CoverageGap.Kind.BRANCH, 12, 2))));
+        assertNotSame(initial, UnitTestGenerationService.chooseCoverageCandidate(initial, "actual gain", gain,
+                List.of(gap(CoverageGap.Kind.LINE, 9, 1), gap(CoverageGap.Kind.BRANCH, 7, 1),
+                        gap(CoverageGap.Kind.BRANCH, 12, 1))));
+    }
+
+    private static CoverageGap gap(CoverageGap.Kind kind, int line, int missed) {
+        var gap = new CoverageGap();
+        gap.setKind(kind);
+        gap.setLineNumber(line);
+        gap.setMissedCount(missed);
+        return gap;
+    }
+
     private CoverageSnapshot passing(int covered, int missed) {
         CoverageSnapshot snapshot = new CoverageSnapshot();
         snapshot.setAvailable(true);
@@ -52,6 +86,7 @@ public class CoverageCandidatePolicyTest extends TestCase {
         execution.setSucceeded(1);
         execution.setFailed(0);
         execution.setExitCode(0);
+        execution.setTestCases(List.of(new com.casc.unittestagent.model.TestCaseExecution("T#exercise()", true, false)));
         snapshot.setExecution(execution);
         return snapshot;
     }

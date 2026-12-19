@@ -17,6 +17,11 @@ public class CallContextModel {
     private String sourceCode;
     private String parameterUsageSummary;
     private List<String> nestedCalls = new ArrayList<>();
+    private List<String> declaredThrows = List.of();
+
+    /** Checked exceptions from a unique same-file declaration, never inferred from the caller's catch. */
+    public List<String> getDeclaredThrows() { return declaredThrows; }
+    public void setDeclaredThrows(List<String> types) { declaredThrows = List.copyOf(types); }
 
     public String getKind() {
         return kind;

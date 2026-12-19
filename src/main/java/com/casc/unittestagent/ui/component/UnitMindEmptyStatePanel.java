@@ -23,20 +23,24 @@ public class UnitMindEmptyStatePanel extends JBPanel<UnitMindEmptyStatePanel> {
      * @param action 可选按钮动作
      */
     public UnitMindEmptyStatePanel(String title, String description, String actionText, Runnable action) {
-        super(new BorderLayout(0, 8));
-        setBorder(JBUI.Borders.empty(16, 14));
+        super(new BorderLayout());
+        setBorder(JBUI.Borders.empty(24, 16));
         setBackground(UIUtil.getPanelBackground());
-        JBPanel<?> textPanel = new JBPanel<>(new BorderLayout(0, 6));
+        JBPanel<?> textPanel = new JBPanel<>(new BorderLayout(0, 10));
         JBLabel titleLabel = new JBLabel(title);
         titleLabel.setFont(titleLabel.getFont().deriveFont(Font.BOLD));
-        JBLabel descriptionLabel = new JBLabel("<html>" + description.replace("\n", "<br>") + "</html>");
+        var descriptionLabel = UnitMindUi.description(description);
         textPanel.add(titleLabel, BorderLayout.NORTH);
         textPanel.add(descriptionLabel, BorderLayout.CENTER);
-        add(textPanel, BorderLayout.CENTER);
+        add(textPanel, BorderLayout.NORTH);
         if (actionText != null && !actionText.isBlank() && action != null) {
             JButton button = new JButton(actionText);
             button.addActionListener(event -> action.run());
-            add(button, BorderLayout.SOUTH);
+            UnitMindUi.primary(button);
+            var actions = new JBPanel<>(new java.awt.FlowLayout(java.awt.FlowLayout.LEFT, 0, 0));
+            actions.setBorder(JBUI.Borders.emptyTop(6));
+            actions.add(button);
+            textPanel.add(actions, BorderLayout.SOUTH);
         }
     }
 }

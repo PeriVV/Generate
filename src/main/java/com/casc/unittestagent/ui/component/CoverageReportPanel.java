@@ -9,7 +9,6 @@ import com.casc.unittestagent.model.CoverageReport;
 import com.casc.unittestagent.model.CoverageSnapshot;
 import com.casc.unittestagent.model.CoverageStatus;
 import com.casc.unittestagent.model.CoverageStopReason;
-import com.casc.unittestagent.model.FailureCategory;
 import com.casc.unittestagent.model.RuntimeDiagnostic;
 import com.casc.unittestagent.model.TestExecutionSummary;
 import com.casc.unittestagent.model.SourceBugAnalysis;
@@ -18,7 +17,6 @@ import com.intellij.ui.JBColor;
 import com.intellij.ui.components.JBLabel;
 import com.intellij.ui.components.JBPanel;
 import com.intellij.ui.components.JBScrollPane;
-import com.intellij.ui.table.JBTable;
 import com.intellij.util.ui.JBUI;
 import com.intellij.util.ui.UIUtil;
 
@@ -29,9 +27,7 @@ import javax.swing.JComponent;
 import javax.swing.JPanel;
 import javax.swing.JProgressBar;
 import javax.swing.JScrollPane;
-import javax.swing.JTable;
 import javax.swing.JTextArea;
-import javax.swing.table.DefaultTableModel;
 import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Dimension;
@@ -56,11 +52,29 @@ public class CoverageReportPanel extends JBPanel<CoverageReportPanel> {
 
     private final CoverageReport report;
     private final CoverageConfig config;
+    private final ReportDisclosurePanel.State viewState;
+    private final ReportNavigation navigation;
+    private final java.util.function.Consumer<List<CoverageGap>> onSupplement;
 
     public CoverageReportPanel(CoverageReport report) {
+        this(report, ReportNavigation.NONE, null);
+    }
+
+    public CoverageReportPanel(CoverageReport report, ReportNavigation navigation,
+                               java.util.function.Consumer<List<CoverageGap>> onSupplement) {
+        this(report, navigation, onSupplement, new ReportDisclosurePanel.State());
+    }
+
+    public CoverageReportPanel(CoverageReport report, ReportNavigation navigation,
+                               java.util.function.Consumer<List<CoverageGap>> onSupplement, ReportDisclosurePanel.State state) {
         super();
+        this.viewState = state;
         this.report = report;
+        this.navigation = navigation;
+        this.onSupplement = onSupplement;
         this.config = CoverageConfigManager.load();
+        if (Double.isFinite(report.getLineThreshold())) this.config.setLineThreshold(report.getLineThreshold());
+        if (Double.isFinite(report.getBranchThreshold())) this.config.setBranchThreshold(report.getBranchThreshold());
         setLayout(new BoxLayout(this, BoxLayout.Y_AXIS));
         setBorder(JBUI.Borders.compound(
                 JBUI.Borders.customLine(JBColor.border(), 1),
@@ -69,10 +83,13 @@ public class CoverageReportPanel extends JBPanel<CoverageReportPanel> {
 
         add(header());
         add(Box.createVerticalStrut(JBUI.scale(7)));
-        add(processPanel());
-        add(Box.createVerticalStrut(JBUI.scale(7)));
+        if (report.getStatus() == CoverageStatus.RUNNING) {
+            add(liveProgress());
+            add(Box.createVerticalStrut(JBUI.scale(5)));
+        }
         add(metricCards());
         addOptionalDetails();
+        ReportDisclosurePanel.alignContentLeft(this);
     }
 
     private JComponent header() {
@@ -82,13 +99,23 @@ public class CoverageReportPanel extends JBPanel<CoverageReportPanel> {
 
         JPanel title = new JPanel(new FlowLayout(FlowLayout.LEFT, 7, 0));
         title.setOpaque(false);
-        JBLabel heading = new JBLabel("覆盖率反馈");
+        JBLabel heading = new JBLabel("所选方法覆盖率");
         heading.setFont(heading.getFont().deriveFont(Font.BOLD));
         title.add(heading);
         title.add(statusBadge());
         panel.add(title);
 
-        StringBuilder summary = new StringBuilder();
+        if (report.getStopReason() != CoverageStopReason.NONE) {
+            var reason = new JTextArea(stopReasonText(report.getStopReason()));
+            reason.setEditable(false); reason.setLineWrap(true); reason.setWrapStyleWord(true); reason.setOpaque(false);
+            reason.setForeground(UIUtil.getContextHelpForeground()); panel.add(reason);
+        }
+        return panel;
+    }
+
+    private JComponent configurationDetails() {
+        StringBuilder summary = new StringBuilder("运行配置：")
+                .append(report.getRuntimeConfigurationOrigin()).append("  ");
         if (report.getStopReason() != null && report.getStopReason() != CoverageStopReason.NONE) {
             summary.append("停止原因：").append(stopReasonText(report.getStopReason())).append("  ");
         }
@@ -100,6 +127,9 @@ public class CoverageReportPanel extends JBPanel<CoverageReportPanel> {
         }
         if (report.getModelRequests() > 0) {
             summary.append("  ·  模型请求 ").append(report.getModelRequests());
+        }
+        if (!report.getCandidateRejections().isEmpty()) {
+            summary.append(" / 不安全补丁拒绝 ").append(report.getCandidateRejections().size());
         }
         if (report.getUnchangedResponses() > 0) {
             summary.append(" / 无变化 ").append(report.getUnchangedResponses());
@@ -122,9 +152,7 @@ public class CoverageReportPanel extends JBPanel<CoverageReportPanel> {
         detail.setRows(2);
         detail.setBorder(JBUI.Borders.emptyTop(3));
         detail.setForeground(UIUtil.getContextHelpForeground());
-        detail.setMaximumSize(new Dimension(Integer.MAX_VALUE, detail.getPreferredSize().height));
-        panel.add(detail);
-        return panel;
+        return detail;
     }
 
     private JComponent statusBadge() {
@@ -136,11 +164,28 @@ public class CoverageReportPanel extends JBPanel<CoverageReportPanel> {
         return badge;
     }
 
+    private boolean usable(CoverageSnapshot snapshot) {
+        return snapshot != null && snapshot.isAvailable() && navigation.sourceMatches(report.getSourceHash())
+                && (report.getStatus() == CoverageStatus.RUNNING || report.getStatus() == CoverageStatus.PASSED
+                || report.getStatus() == CoverageStatus.BELOW_THRESHOLD);
+    }
+
     private JComponent metricCards() {
+        if (!usable(report.getGenerated())) {
+            var summary = new JPanel(); summary.setOpaque(false); summary.setLayout(new BoxLayout(summary, BoxLayout.Y_AXIS));
+            summary.add(new JBLabel(report.getStatus() == CoverageStatus.RUNNING ? "覆盖率：正在测量…" : "覆盖率：当前不可用"));
+            summary.add(executionSummary(report.getGenerated()));
+            return summary;
+        }
         // 纵向卡片在窄工具窗口中不会互相挤压或制造整页横向滚动。
-        JPanel cards = new JPanel(new java.awt.GridLayout(0, 1, 0, JBUI.scale(8)));
+        JPanel cards = new JPanel();
+        cards.setLayout(new BoxLayout(cards, BoxLayout.Y_AXIS));
         cards.setOpaque(false);
-        cards.add(metricCard("本次生成", report.getGenerated()));
+        cards.add(metricCard("当前测试集合 → 所选方法", report.getGenerated()));
+        var scopeHint = messageArea("按可执行源码行去重；包含方法内回调。");
+        scopeHint.setForeground(UIUtil.getContextHelpForeground());
+        scopeHint.setToolTipText("重复执行不会累计行数。范围包括方法本体、lambda 和匿名类回调；普通辅助方法、命名局部类及成员类各自统计。行覆盖表示至少一个指令执行，分支覆盖另行判断。");
+        cards.add(scopeHint);
         return cards;
     }
 
@@ -178,7 +223,7 @@ public class CoverageReportPanel extends JBPanel<CoverageReportPanel> {
         progress.setPreferredSize(new Dimension(JBUI.scale(300), JBUI.scale(20)));
         if (report.getStatus() == CoverageStatus.RUNNING
                 && report.getPhase() == CoveragePhase.NOT_STARTED) {
-            progress.setIndeterminate(true);
+            animateWhileShowing(progress, true);
         }
         JBLabel progressLabel = new JBLabel(progressText);
         progressLabel.setForeground(report.getStatus() == CoverageStatus.RUNNING
@@ -192,27 +237,22 @@ public class CoverageReportPanel extends JBPanel<CoverageReportPanel> {
     private JComponent metricCard(String title, CoverageSnapshot snapshot) {
         JPanel card = new JPanel();
         card.setLayout(new BoxLayout(card, BoxLayout.Y_AXIS));
-        card.setBorder(BorderFactory.createCompoundBorder(
-                JBUI.Borders.customLine(JBColor.border(), 1),
-                JBUI.Borders.empty(7, 9)));
-        card.setBackground(UIUtil.getPanelBackground());
-
-        JPanel headingRow = new JPanel(new BorderLayout());
-        headingRow.setOpaque(false);
-        JBLabel titleLabel = new JBLabel(title);
-        titleLabel.setFont(titleLabel.getFont().deriveFont(Font.BOLD));
-        headingRow.add(titleLabel, BorderLayout.WEST);
-        headingRow.add(new JBLabel("目标：行 " + percent(config.getLineThreshold())
-                + " / 分支 " + percent(config.getBranchThreshold())), BorderLayout.EAST);
-        card.add(headingRow);
-        card.add(Box.createVerticalStrut(JBUI.scale(5)));
+        card.setBorder(JBUI.Borders.empty(2, 0));
+        card.setOpaque(false);
+        card.setToolTipText("目标：行 " + percent(config.getLineThreshold()) + " / 分支 " + percent(config.getBranchThreshold()));
 
         boolean running = report.getStatus() == CoverageStatus.RUNNING;
+        if (running && usable(snapshot)) {
+            JBLabel measured = new JBLabel("已完成候选的测量结果；补测仍在进行");
+            measured.setForeground(UIUtil.getContextHelpForeground());
+            card.add(measured);
+            card.add(Box.createVerticalStrut(JBUI.scale(4)));
+        }
         card.add(metricRow("行", snapshot == null ? null : snapshot.getLine(),
-                config.getLineThreshold(), snapshot != null && snapshot.isAvailable(), false, running));
+                config.getLineThreshold(), usable(snapshot), false, running));
         card.add(Box.createVerticalStrut(JBUI.scale(4)));
         card.add(metricRow("分支", snapshot == null ? null : snapshot.getBranch(),
-                config.getBranchThreshold(), snapshot != null && snapshot.isAvailable(), true, running));
+                config.getBranchThreshold(), usable(snapshot), true, running));
         card.add(Box.createVerticalStrut(JBUI.scale(5)));
         card.add(executionSummary(snapshot));
         return card;
@@ -232,9 +272,9 @@ public class CoverageReportPanel extends JBPanel<CoverageReportPanel> {
 
         JProgressBar bar = new JProgressBar(0, 1000);
         bar.setStringPainted(false);
-        bar.setPreferredSize(new Dimension(JBUI.scale(150), JBUI.scale(19)));
-        if (running) {
-            bar.setIndeterminate(true);
+        bar.setPreferredSize(new Dimension(JBUI.scale(150), JBUI.scale(8)));
+        if (running && !available) {
+            animateWhileShowing(bar, true);
             bar.setString("执行中...");
         } else if (!available || metric == null) {
             bar.setValue(0);
@@ -264,8 +304,10 @@ public class CoverageReportPanel extends JBPanel<CoverageReportPanel> {
     private JComponent executionSummary(CoverageSnapshot snapshot) {
         TestExecutionSummary execution = snapshot == null ? null : snapshot.getExecution();
         String text;
-        if (execution == null) {
-            text = "测试：不可用";
+        if (report.getStatus() == CoverageStatus.STALE) {
+            text = "运行证明已失效，请重新执行。";
+        } else if (execution == null || execution.getFound() == 0) {
+            text = "测试：尚无真实执行记录";
         } else {
             text = "测试：" + execution.getSucceeded() + "/" + execution.getFound() + " 通过";
             if (execution.getFailed() > 0) text += "  ·  " + execution.getFailed() + " 失败";
@@ -284,33 +326,53 @@ public class CoverageReportPanel extends JBPanel<CoverageReportPanel> {
     }
 
     private void addOptionalDetails() {
-        if (report.getSourceBugAnalysis() != null
-                && report.getSourceBugAnalysis().isAttempted()) {
-            add(Box.createVerticalStrut(JBUI.scale(8)));
-            add(sourceBugAnalysisPanel(report.getSourceBugAnalysis()));
-        }
-        if (!report.getHistory().isEmpty()) {
-            add(Box.createVerticalStrut(JBUI.scale(7)));
-            add(roundHistoryPanel());
-        }
-        if (!report.getMessage().isBlank()) {
-            add(Box.createVerticalStrut(JBUI.scale(6)));
-            add(messageArea(report.getMessage()));
-        }
-
         List<RuntimeDiagnostic> diagnostics = report.getGenerated() == null
                 || report.getGenerated().getExecution() == null
                 ? List.of() : report.getGenerated().getExecution().getDiagnostics();
         if (!diagnostics.isEmpty()) {
             add(Box.createVerticalStrut(JBUI.scale(7)));
-            add(sectionTitle("运行失败（" + diagnostics.size() + "）"));
-            add(diagnosticTable(diagnostics));
+            add(new RuntimeDiagnosticPanel(report.getGenerated().getExecution(),
+                    report.getStatus() == CoverageStatus.STALE || report.getStatus() == CoverageStatus.RUNNING
+                            || !navigation.sourceMatches(report.getSourceHash()) ? ReportNavigation.NONE : navigation, viewState));
         }
-        if (!report.getGaps().isEmpty()) {
+        if (!report.getGaps().isEmpty() || usable(report.getGenerated())) {
             add(Box.createVerticalStrut(JBUI.scale(7)));
-            add(sectionTitle("未覆盖目标（" + report.getGaps().size() + "）"));
-            add(gapTable(report.getGaps()));
+            var gaps = new CoverageGapPanel(report.getGaps(), navigation, usable(report.getGenerated()),
+                    report.getSourceHash(), onSupplement, viewState);
+            if (usable(report.getGenerated())) add(gaps);
+            else add(new ReportDisclosurePanel("历史缺口（" + report.getGaps().size() + "）", gaps, false, viewState, "coverage.historicalGaps"));
         }
+        if (report.getSourceBugAnalysis() != null && report.getSourceBugAnalysis().isAttempted()) {
+            add(new ReportDisclosurePanel("源码缺陷分析（待核查）", sourceBugAnalysisPanel(report.getSourceBugAnalysis()),
+                    false, viewState, "coverage.sourceBug"));
+        }
+        if (report.getStatus() == CoverageStatus.STALE && !report.getMessage().isBlank()) add(messageArea(report.getMessage()));
+        var details = new JPanel(); details.setOpaque(false); details.setLayout(new BoxLayout(details, BoxLayout.Y_AXIS));
+        details.add(configurationDetails()); details.add(processPanel());
+        if (!report.getHistory().isEmpty()) details.add(roundHistoryPanel());
+        if (!report.getMessage().isBlank()) details.add(messageArea(report.getMessage()));
+        add(new ReportDisclosurePanel("运行详情与历史", details, false, viewState, "coverage.execution"));
+    }
+
+    private JComponent liveProgress() {
+        var panel = new JPanel(new BorderLayout(0, 3)); panel.setOpaque(false);
+        var label = new JTextArea(report.getProgressMessage().isBlank() ? "正在运行…" : report.getProgressMessage());
+        label.setEditable(false); label.setLineWrap(true); label.setWrapStyleWord(true); label.setOpaque(false);
+        var bar = new JProgressBar(0, 1000); bar.setValue((int) Math.round(report.getProgressFraction() * 1000));
+        animateWhileShowing(bar, report.getPhase() == CoveragePhase.NOT_STARTED);
+        bar.setPreferredSize(new Dimension(200, JBUI.scale(5)));
+        bar.setString(report.getProgressMessage()); bar.setStringPainted(false);
+        panel.add(label, BorderLayout.NORTH); panel.add(bar, BorderLayout.SOUTH);
+        return panel;
+    }
+
+    private static void animateWhileShowing(JProgressBar bar, boolean requested) {
+        // Native look-and-feel timers must stop when a report is replaced or its disclosure is closed.
+        bar.addHierarchyListener(event -> {
+            if ((event.getChangeFlags() & java.awt.event.HierarchyEvent.SHOWING_CHANGED) != 0)
+                bar.setIndeterminate(requested && bar.isShowing());
+        });
+        bar.setIndeterminate(requested && bar.isShowing());
     }
 
     private JComponent sourceBugAnalysisPanel(SourceBugAnalysis analysis) {
@@ -387,7 +449,7 @@ public class CoverageReportPanel extends JBPanel<CoverageReportPanel> {
             result.setLayout(new BoxLayout(result, BoxLayout.Y_AXIS));
             result.setOpaque(false);
             JBLabel outcome = new JBLabel(roundOutcome(snapshot));
-            outcome.setForeground(snapshot != null && snapshot.isAvailable()
+            outcome.setForeground(usable(snapshot)
                     ? UIUtil.getContextHelpForeground() : ERROR);
             if (snapshot != null && !snapshot.getMessage().isBlank()) {
                 outcome.setToolTipText(snapshot.getMessage());
@@ -397,9 +459,9 @@ public class CoverageReportPanel extends JBPanel<CoverageReportPanel> {
             JPanel bars = new JPanel(new java.awt.GridLayout(1, 2, JBUI.scale(7), 0));
             bars.setOpaque(false);
             bars.add(historyBar("行", snapshot == null ? null : snapshot.getLine(),
-                    snapshot != null && snapshot.isAvailable(), false, config.getLineThreshold()));
+                    usable(snapshot), false, config.getLineThreshold()));
             bars.add(historyBar("分支", snapshot == null ? null : snapshot.getBranch(),
-                    snapshot != null && snapshot.isAvailable(), true, config.getBranchThreshold()));
+                    usable(snapshot), true, config.getBranchThreshold()));
             result.add(bars);
             row.add(result, BorderLayout.CENTER);
             panel.add(row);
@@ -409,9 +471,10 @@ public class CoverageReportPanel extends JBPanel<CoverageReportPanel> {
     }
 
     private String roundOutcome(CoverageSnapshot snapshot) {
+        if (report.getStatus() == CoverageStatus.STALE) return "历史结果已失效，请重新测量当前代码。";
         if (snapshot == null) return "未产生执行结果，覆盖率不计入";
         TestExecutionSummary execution = snapshot.getExecution();
-        if (snapshot.isAvailable()) {
+        if (usable(snapshot)) {
             String branch = snapshot.getBranch().isApplicable()
                     ? percent(snapshot.getBranch().getRate()) : "N/A";
             return "行 " + percent(snapshot.getLine().getRate()) + "  ·  分支 " + branch
@@ -460,7 +523,7 @@ public class CoverageReportPanel extends JBPanel<CoverageReportPanel> {
         return visualization;
     }
 
-    private JComponent messageArea(String text) {
+    private JTextArea messageArea(String text) {
         JTextArea area = new JTextArea(text);
         area.setEditable(false);
         area.setLineWrap(true);
@@ -471,90 +534,6 @@ public class CoverageReportPanel extends JBPanel<CoverageReportPanel> {
         area.setBorder(JBUI.Borders.emptyLeft(2));
         area.setRows(Math.min(2, Math.max(1, text.split("\\R").length)));
         return area;
-    }
-
-    private JComponent diagnosticTable(List<RuntimeDiagnostic> diagnostics) {
-        DefaultTableModel model = readOnlyModel(new String[]{"测试", "异常", "消息"});
-        int count = Math.min(20, diagnostics.size());
-        for (int index = 0; index < count; index++) {
-            RuntimeDiagnostic diagnostic = diagnostics.get(index);
-            String message = diagnostic.getMessage().isBlank() ? "未提供异常消息" : diagnostic.getMessage();
-            if (diagnostic.getExpectedInvocationCount() >= 0
-                    && diagnostic.getActualInvocationCount() >= 0) {
-                message += "  |  verify 次数：期望 " + diagnostic.getExpectedInvocationCount()
-                        + " / 实际 " + diagnostic.getActualInvocationCount();
-            }
-            if (diagnostic.getSourceLine() > 0) {
-                message += "  |  L" + diagnostic.getSourceLine() + ": " + diagnostic.getSourceSnippet();
-            }
-            if (!diagnostic.getSuggestion().isBlank()) message += "  |  建议：" + diagnostic.getSuggestion();
-            String usefulStack = usefulStack(diagnostic);
-            if (!usefulStack.isBlank()) message += "  |  " + usefulStack;
-            String exception = diagnostic.getCategory().isBlank()
-                    ? diagnostic.getExceptionType()
-                    : FailureCategory.fromCode(diagnostic.getCategory()).displayText()
-                            + " / " + diagnostic.getExceptionType();
-            model.addRow(new Object[]{diagnostic.getTestId(), exception, message});
-        }
-        JBTable table = table(model);
-        table.getColumnModel().getColumn(0).setPreferredWidth(JBUI.scale(190));
-        table.getColumnModel().getColumn(1).setPreferredWidth(JBUI.scale(150));
-        table.getColumnModel().getColumn(2).setPreferredWidth(JBUI.scale(420));
-        return tableScroll(table, Math.min(4, count));
-    }
-
-    private JComponent gapTable(List<CoverageGap> gaps) {
-        DefaultTableModel model = readOnlyModel(new String[]{"行", "类型", "遗漏", "源码"});
-        int count = Math.min(50, gaps.size());
-        for (int index = 0; index < count; index++) {
-            CoverageGap gap = gaps.get(index);
-            String type = gap.getKind() == CoverageGap.Kind.BRANCH ? "分支" : "行";
-            String missed = gap.getKind() == CoverageGap.Kind.BRANCH
-                    ? gap.getMissedCount() + "/" + gap.getTotalCount() : "未覆盖";
-            model.addRow(new Object[]{"L" + gap.getLineNumber(), type, missed, gap.getSource()});
-        }
-        JBTable table = table(model);
-        table.getColumnModel().getColumn(0).setPreferredWidth(JBUI.scale(55));
-        table.getColumnModel().getColumn(1).setPreferredWidth(JBUI.scale(65));
-        table.getColumnModel().getColumn(2).setPreferredWidth(JBUI.scale(75));
-        table.getColumnModel().getColumn(3).setPreferredWidth(JBUI.scale(600));
-        return tableScroll(table, Math.min(5, count));
-    }
-
-    private DefaultTableModel readOnlyModel(String[] columns) {
-        return new DefaultTableModel(columns, 0) {
-            @Override
-            public boolean isCellEditable(int row, int column) {
-                return false;
-            }
-        };
-    }
-
-    private JBTable table(DefaultTableModel model) {
-        JBTable table = new JBTable(model);
-        table.setAutoResizeMode(JTable.AUTO_RESIZE_LAST_COLUMN);
-        table.setShowGrid(false);
-        table.setStriped(true);
-        table.setRowSelectionAllowed(true);
-        return table;
-    }
-
-    private JComponent tableScroll(JBTable table, int visibleRows) {
-        JBScrollPane scroll = new JBScrollPane(table);
-        scroll.setHorizontalScrollBarPolicy(JScrollPane.HORIZONTAL_SCROLLBAR_AS_NEEDED);
-        scroll.setVerticalScrollBarPolicy(JScrollPane.VERTICAL_SCROLLBAR_AS_NEEDED);
-        int height = table.getTableHeader().getPreferredSize().height
-                + table.getRowHeight() * Math.max(1, visibleRows) + JBUI.scale(3);
-        scroll.setPreferredSize(new Dimension(JBUI.scale(760), height));
-        return scroll;
-    }
-
-    private String usefulStack(RuntimeDiagnostic diagnostic) {
-        if (diagnostic.getStackTrace().isEmpty()) return "";
-        return diagnostic.getStackTrace().stream()
-                .filter(line -> line.startsWith("Caused by:"))
-                .reduce((first, second) -> second)
-                .orElse(diagnostic.getStackTrace().get(0));
     }
 
     private String statusText(CoverageStatus status) {
@@ -591,6 +570,7 @@ public class CoverageReportPanel extends JBPanel<CoverageReportPanel> {
             case NO_PROGRESS -> "覆盖率无增益";
             case REPEATED_CODE -> "返回了重复代码";
             case REPAIR_BUDGET_EXHAUSTED -> "修复预算已耗尽";
+            case WORKFLOW_BUDGET_EXHAUSTED -> "任务预算已耗尽";
             case TEST_FAILURE -> "测试持续失败";
             case TEST_DESIGN_ERROR -> "测试设计错误";
             case RUNTIME_ENVIRONMENT_FAILURE -> "运行环境失败";
@@ -608,7 +588,7 @@ public class CoverageReportPanel extends JBPanel<CoverageReportPanel> {
     }
 
     private String percent(double rate) {
-        return String.format(Locale.ROOT, "%.1f%%", rate * 100.0d);
+        return com.casc.unittestagent.util.CoverageDisplay.percent(rate);
     }
 
     /** 紧凑的阶段轨道：蓝色表示当前，绿色表示已经真实经过，灰色表示未执行。 */

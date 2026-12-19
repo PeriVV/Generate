@@ -135,6 +135,7 @@ public class EvalInfrastructureTest extends TestCase {
         assertEquals(1, telemetry.getGenerationRequests());
         assertEquals(1, telemetry.getCompileRepairRequests());
         assertEquals("class GeneratedTest {}", telemetry.getInitialTestCode());
+        assertEquals(List.of("class GeneratedTest {}"),telemetry.getGeneratedCandidates());
 
         EvalCaseManifest manifest = EvalCaseLoader.load(projectRoot().resolve("evaluation/cases")).stream()
                 .filter(item -> item.getScope() == EvalCaseManifest.Scope.METHOD).findFirst().orElseThrow();

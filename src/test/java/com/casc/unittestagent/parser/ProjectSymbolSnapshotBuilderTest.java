@@ -12,6 +12,295 @@ import java.util.List;
 import java.util.stream.Collectors;
 
 public class ProjectSymbolSnapshotBuilderTest extends LightJavaCodeInsightFixtureTestCase {
+    public void testInitialParameterCastCollectsReceiverAndInheritedGetterSignatures() {
+        var file = myFixture.configureByText("Validator.java", """
+                package sample;
+                class Validator {
+                    void <caret>validate(Object input) {
+                        Record record = (Record) input;
+                        String label = record.getLabel();
+                        if (record.isNew() && record.getKind() == null) return;
+                    }
+                }
+                class Base { public boolean isNew() { return true; } }
+                class Named extends Base { public final String getLabel() { return "value"; } }
+                class Record extends Named {
+                    public Kind getKind() { return null; }
+                    public void setKind(Kind kind) {}
+                }
+                class Kind {}
+                """);
+        var method = new JavaSourceAnalyzer().analyze(file.getText(), "validate");
+        var snapshot = ReadAction.compute(() ->
+                new ProjectSymbolSnapshotBuilder().build(getProject(), file, myFixture.getEditor(), method));
+        var receiver = typeEndingWith(snapshot, ".Record");
+        assertTrue(receiver.getMethods().stream().anyMatch(m -> "sample.Named#getLabel()".equals(m.getId())
+                && m.isFinalMethod() && "java.lang.String".equals(m.getReturnType())));
+        assertTrue(receiver.getMethods().stream().anyMatch(m -> "sample.Base#isNew()".equals(m.getId())
+                && !m.isFinalMethod() && "boolean".equals(m.getReturnType())));
+        assertTrue(receiver.getMethods().stream().anyMatch(m -> "sample.Record#getKind()".equals(m.getId())
+                && "sample.Kind".equals(m.getReturnType())));
+        assertTrue(receiver.getMethods().stream().anyMatch(m -> "setKind".equals(m.getName())));
+        assertNotNull(typeEndingWith(snapshot, ".Named"));
+        assertNotNull(typeEndingWith(snapshot, ".Base"));
+        assertNotNull(typeEndingWith(snapshot, ".Kind"));
+    }
+
+    public void testCastOfAFieldDoesNotSupplyAParameterFixture() {
+        var file = myFixture.configureByText("Validator.java", """
+                package sample;
+                class Validator {
+                    Object stored;
+                    void <caret>validate(Object input) { Entry entry = (Entry) stored; }
+                }
+                class Entry { public String getLabel() { return ""; } }
+                """);
+        var method = new JavaSourceAnalyzer().analyze(file.getText(), "validate");
+        var snapshot = ReadAction.compute(() ->
+                new ProjectSymbolSnapshotBuilder().build(getProject(), file, myFixture.getEditor(), method));
+        assertTrue(snapshot.isUsable());
+        assertFalse(snapshot.getTypes().stream().anyMatch(t -> "sample.Entry".equals(t.getQualifiedName())));
+    }
+
+    public void testPaginationMinimumsFollowResolvedArgumentBindings() {
+        myFixture.addClass("""
+                package org.springframework.data.domain;
+                public class PageRequest {
+                    public static PageRequest of(int page, int size) { return new PageRequest(); }
+                }
+                """);
+        String source = """
+                package sample;
+                import org.springframework.data.domain.PageRequest;
+                class Listing {
+                    PageRequest <caret>list(int index, int limit) { return page(limit, index); }
+                    private PageRequest page(int size, int number) { return PageRequest.of(number, size); }
+                    PageRequest optional(boolean paginate, int index, int limit) {
+                        return paginate ? PageRequest.of(index, limit) : null;
+                    }
+                }
+                """;
+        var file = myFixture.configureByText("Listing.java", source);
+        var builder = new ProjectSymbolSnapshotBuilder();
+        var model = new JavaSourceAnalyzer().analyze(file.getText(), "list");
+        ReadAction.compute(() -> builder.build(getProject(), file, myFixture.getEditor(), model));
+        new com.casc.unittestagent.generator.TestDataGenerator().enrich(model);
+        var inputs = model.getParameters();
+        assertEquals(List.of("0"), inputs.get(0).getNormalValues());
+        assertEquals(List.of("0"), inputs.get(0).getBoundaryValues());
+        assertEquals(List.of("-1"), inputs.get(0).getInvalidValues());
+        assertEquals(List.of("1"), inputs.get(1).getBoundaryValues());
+        assertEquals(List.of("0"), inputs.get(1).getInvalidValues());
+        var scenarios = new com.casc.unittestagent.generator.TestScenarioPlanner().plan(model);
+        assertTrue(scenarios.stream().anyMatch(s -> "BOUNDARY".equals(s.getType()) && "0".equals(s.getInputValues().get("index"))));
+        assertTrue(scenarios.stream().anyMatch(s -> "EXCEPTION".equals(s.getType()) && s.getTargetConditions().contains("index == -1")));
+        assertTrue(model.getExecutionPaths().interactionFacts().stream().anyMatch(fact -> fact.contains("PageImpl")));
+        var owner = ((com.intellij.psi.PsiJavaFile) file).getClasses()[0];
+        var optional = owner.findMethodsByName("optional", false)[0];
+        assertTrue(ReadAction.compute(() -> SourceExecutionPathAnalyzer.analyze(optional)).parameterMinimums().isEmpty());
+    }
+
+    public void testConstantNullCannotReachPathsAfterTheDelegatedEarlyReturn() {
+        String source = """
+                package sample;
+                class AlertCounts {
+                    public long count(String id) { return count(id, null); }
+                    public long count(String id, String[] roles) {
+                        if (!needsFilter(roles)) return 1;
+                        return groups(roles);
+                    }
+                    private boolean needsFilter(String[] values) { return values != null && values.length > 0; }
+                    private long groups(String[] roles) {
+                        return roles.length == 2 ? 5 : 8;
+                    }
+                }
+                """;
+        var owner = myFixture.configureByText("AlertCounts.java", source);
+        var overloads = ((com.intellij.psi.PsiJavaFile) owner).getClasses()[0].findMethodsByName("count", false);
+        var wrapper = java.util.Arrays.stream(overloads).filter(method -> method.getParameterList().getParametersCount() == 1).findFirst().orElseThrow();
+        var filtered = java.util.Arrays.stream(overloads).filter(method -> method.getParameterList().getParametersCount() == 2).findFirst().orElseThrow();
+        int groupedLine = source.split("return roles.length", 2)[0].split("\n", -1).length;
+        ReadAction.run(() -> {
+            assertTrue(SourceExecutionPathAnalyzer.analyze(wrapper).paths().stream().noneMatch(path -> path.location().contains("groups(")));
+            assertTrue(SourceExecutionPathAnalyzer.coverageRoutes(wrapper, Set.of(groupedLine)).isEmpty());
+            var route = SourceExecutionPathAnalyzer.coverageRoutes(filtered, Set.of(groupedLine)).get(groupedLine);
+            assertNotNull(route);
+            assertTrue(route.location().contains("groups(roles)"));
+            assertEquals(2, route.branchAlternatives().size());
+            assertTrue(route.conditions().stream().anyMatch(condition -> condition.contains("needsFilter(roles)")));
+        });
+    }
+
+    public void testClassGapOnSharedLineDoesNotMistakeOneMethodForAnother() {
+        String source = """
+                package sample;
+                class Subject {
+                    int first(boolean value) { return value ? 1 : 2; } int second(boolean value) { return value ? 3 : 4; }
+                }
+                """;
+        var file = (com.intellij.psi.PsiJavaFile) myFixture.configureByText("Subject.java", source);
+        var model = new JavaSourceAnalyzer().analyze(source, "first");
+        var gap = new com.casc.unittestagent.model.CoverageGap();
+        gap.setKind(com.casc.unittestagent.model.CoverageGap.Kind.BRANCH);
+        gap.setLineNumber(3);
+        ReadAction.run(() -> ClassCoverageGapRouter.assign(file, model, List.of(gap)));
+        assertNull(gap.getEntryPoint());
+    }
+
+    public void testExecutionPathsFollowResolvedCallsAndExcludeDeferredOrCaughtExceptions() {
+        String source = """
+                package sample;
+                class ReportService {
+                    private Store store;
+                    int <caret>run(String key, boolean refresh, Boolean visible) {
+                        if (refresh) update(key);
+                        try { ignored(); } catch (IllegalStateException e) { }
+                        Runnable later = () -> store.read("deferred");
+                        return visible == null || visible ? display(key) : 0;
+                    }
+                    private void update(String key) { store.write(require(key)); }
+                    private int require(String key) {
+                        int value = store.read(key);
+                        if (value < 0) throw new IllegalArgumentException();
+                        return value;
+                    }
+                    private int require(int key) { throw new UnsupportedOperationException(); }
+                    private int display(String key) { return store.read(key); }
+                    private void ignored() { throw new IllegalStateException(); }
+                }
+                interface Store { int read(String key); void write(int value); }
+                """;
+        var file = myFixture.configureByText("ReportService.java", source);
+        var model = new JavaSourceAnalyzer().analyze(source.replace("<caret>", ""), "run");
+        ReadAction.compute(() -> new ProjectSymbolSnapshotBuilder().build(getProject(), file, myFixture.getEditor(), model));
+        var paths = model.getExecutionPaths();
+        var exceptions = paths.paths().stream()
+                .filter(path -> path.kind() == com.casc.unittestagent.model.SourceExecutionPaths.Kind.EXCEPTION).toList();
+        assertEquals(exceptions.toString(), 1, exceptions.size());
+        assertTrue(exceptions.get(0).location().contains("update(key) → require(key)"));
+        assertTrue(exceptions.get(0).conditions().stream().anyMatch(condition -> condition.contains("refresh")));
+        assertTrue(exceptions.get(0).effect().contains("IllegalArgumentException"));
+        assertEquals(3L, paths.paths().stream()
+                .filter(path -> path.kind() == com.casc.unittestagent.model.SourceExecutionPaths.Kind.BRANCH).count());
+        String interactions = paths.interactionFacts().toString();
+        assertTrue(interactions.contains("display(key)") && interactions.contains("store.write(require(key))"));
+        assertFalse(interactions.contains("deferred"));
+        var scenarios = new com.casc.unittestagent.generator.TestScenarioPlanner().plan(model,
+                com.casc.unittestagent.model.TestStrategySelection.defaults());
+        assertTrue(scenarios.stream().anyMatch(scenario -> scenario.isRequiresModelPlanning()
+                && "EXCEPTION".equals(scenario.getType()) && scenario.getDescription().contains("IllegalArgumentException")));
+    }
+
+    public void testPropertyEvidenceDoesNotTreatAnotherObjectsFieldAsOwnDtoStorage() {
+        String source = """
+                package sample;
+                class Subject { String <caret>run(Request value) { return value.getName(); } }
+                class Request {
+                    Other other = new Other();
+                    String own;
+                    public String getName() { return other.name; }
+                    public void setName(String name) { other.name = name; }
+                    public String getOwn() { return own; }
+                    public void setOwn(String value) { own = value; }
+                }
+                class Other { String name; }
+                """;
+        var file = myFixture.configureByText("Subject.java", source);
+        var method = new JavaSourceAnalyzer().analyze(source.replace("<caret>", ""), "run");
+        var snapshot = ReadAction.compute(() -> new ProjectSymbolSnapshotBuilder().build(getProject(), file, myFixture.getEditor(), method));
+        var request = typeEndingWith(snapshot, "Request");
+        assertTrue(request.getMethods().stream().filter(m -> m.getName().equals("getName")).allMatch(m -> m.getPropertyReadField().isBlank()));
+        assertTrue(request.getMethods().stream().filter(m -> m.getName().equals("setName")).allMatch(m -> m.getPropertyWriteField().isBlank()));
+        assertTrue(request.getMethods().stream().anyMatch(m -> m.getName().equals("getOwn") && m.getPropertyReadField().equals("sample.Request#own")));
+    }
+    public void testReportsWhichOverloadWasActuallySelected() {
+        String source = """
+                package sample;
+                class Subject { int <caret>run(int value) { return Reply.success(value); } }
+                class Reply {
+                    static int success(int data) { return data; }
+                    static int success(long message) { return 0; }
+                }
+                """;
+        var file = myFixture.configureByText("Subject.java", source);
+        var method = new JavaSourceAnalyzer().analyze(source.replace("<caret>", ""), "run");
+        var snapshot = ReadAction.compute(() -> new ProjectSymbolSnapshotBuilder().build(getProject(), file, myFixture.getEditor(), method));
+        assertTrue(snapshot.getResolvedCalls().toString(), snapshot.getResolvedCalls().stream().anyMatch(s -> s.contains("Reply.success(value) -> sample.Reply#success(int)")));
+    }
+    public void testInterfaceContractIncludesInheritedGenericAbstractMembers() {
+        myFixture.addClass("package framework; public interface Base<T> { T find(String id); void accept(T value); }");
+        myFixture.addClass("package framework; public interface Child extends Base<String> { int size(); }");
+        String source = "package sample; class Subject { int <caret>run(framework.Child child) { return child.size(); } }";
+        var file = myFixture.configureByText("Subject.java", source);
+        var model = new JavaSourceAnalyzer().analyze(source.replace("<caret>", ""), "run");
+        var snapshot = ReadAction.compute(() -> new ProjectSymbolSnapshotBuilder().build(getProject(), file, myFixture.getEditor(), model));
+        var child = typeEndingWith(snapshot, "Child"); assertTrue(child.isApiComplete());
+        assertTrue(child.getMethods().stream().anyMatch(m -> m.getName().equals("find") && m.isAbstractMethod() && m.getReturnType().equals("java.lang.String")));
+        assertTrue(child.getMethods().stream().anyMatch(m -> m.getName().equals("accept") && m.getParameterTypes().equals(List.of("java.lang.String"))));
+    }
+    public void testConcreteFixtureSubtypesSkipAnonymousAndLocalClasses() {
+        String source = """
+                package sample;
+                class AnimalService {
+                    int <caret>score(Animal animal) { return animal.score(); }
+                    Animal anonymous() { return new Animal() { int score() { return 2; } }; }
+                    Animal local() {
+                        class LocalWolf extends Animal { int score() { return 3; } }
+                        return new LocalWolf();
+                    }
+                    static class Cat extends Animal { int score() { return 4; } }
+                }
+                abstract class Animal { abstract int score(); }
+                class Dog extends Animal { int score() { return 1; } }
+                """;
+        PsiFile file = myFixture.configureByText("AnimalService.java", source);
+        MethodModel model = new JavaSourceAnalyzer().analyze(source.replace("<caret>", ""), "score", 3);
+        var snapshot = ReadAction.compute(() -> new ProjectSymbolSnapshotBuilder()
+                .build(getProject(), file, myFixture.getEditor(), model));
+        assertEquals(Set.of("sample.Dog", "sample.AnimalService.Cat"),
+                Set.copyOf(typeEndingWith(snapshot, "Animal").getConcreteSubtypes()));
+    }
+    public void testStaticInitializerIncludesPublicHolderSetupApis() {
+        String source="""
+                package sample;
+                class Subject {
+                    static final Object DEPENDENCY=Holder.getBean();
+                    public static int <caret>score(int value) { return value; }
+                }
+                class Holder {
+                    public static Object getBean() { return null; }
+                    public void setContext(Object context) {}
+                }
+                """;
+        var file=myFixture.configureByText("Subject.java",source);
+        var model=new JavaSourceAnalyzer().analyze(source.replace("<caret>",""),"score");
+        var snapshot=ReadAction.compute(()->new ProjectSymbolSnapshotBuilder().build(getProject(),file,myFixture.getEditor(),model));
+        var holder=typeEndingWith(snapshot,"Holder");
+        var names=holder.getMethods().stream().map(method->method.getName()).collect(Collectors.toSet());
+        assertTrue(names.toString(),names.containsAll(Set.of("getBean","setContext")));
+        assertFalse(names.contains("score"));
+    }
+    public void testIncludesUncalledSetupAndObservationApisOfTargetClass() {
+        String source = """
+                package sample;
+                class Registry<T> {
+                    private T value;
+                    public void <caret>update(T input) { value = input; }
+                    public T latest() { return value; }
+                    public void clear() { value = null; }
+                    void packageQuery() {}
+                    private void hidden() {}
+                }
+                """;
+        PsiFile file=myFixture.configureByText("Registry.java",source);
+        MethodModel model=new JavaSourceAnalyzer().analyze(source.replace("<caret>",""),"update");
+        var snapshot=ReadAction.compute(()->new ProjectSymbolSnapshotBuilder().build(getProject(),file,myFixture.getEditor(),model));
+        var methods=typeEndingWith(snapshot,"Registry").getMethods();
+        Set<String> names=methods.stream().map(method->method.getName()).collect(Collectors.toSet());
+        assertTrue(names.toString(),names.containsAll(Set.of("update","latest","clear","packageQuery")));
+        assertFalse(names.contains("hidden"));assertFalse(names.contains("getClass"));
+        assertTrue(methods.stream().filter(method->method.getName().equals("latest")).allMatch(method->method.getSourceCode().contains("return value")));
+    }
     public void testCollectsResolvedOverloadsAndVarArgs() {
         String source = """
                 package sample;
@@ -312,6 +601,19 @@ public class ProjectSymbolSnapshotBuilderTest extends LightJavaCodeInsightFixtur
         assertEquals(1, payment.getConstructors().size());
         assertEquals(List.of("sample.Ledger", "java.lang.String"),
                 payment.getConstructors().get(0).getParameterTypes());
+    }
+
+    public void testDoesNotInventPublicConstructorForSameNamedAnnotationOrPrivateFactory() {
+        String source = """
+                package sample;
+                @interface RequiredArgsConstructor {}
+                @RequiredArgsConstructor
+                class Subject { private final String value = "fixed"; int <caret>run() { return 1; } }
+                """;
+        var file = myFixture.configureByText("Subject.java", source);
+        var model = new JavaSourceAnalyzer().analyze(source.replace("<caret>", ""), "run");
+        var snapshot = ReadAction.compute(() -> new ProjectSymbolSnapshotBuilder().build(getProject(), file, myFixture.getEditor(), model));
+        assertTrue(typeEndingWith(snapshot, "Subject").getConstructors().isEmpty());
     }
 
     public void testSynthesizesLombokConstructorsForFieldTypes() {
